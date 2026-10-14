@@ -148,9 +148,7 @@ Scan the Plugins folder for broken packages and repair them.
 Normally this is not needed, but if the Plugins files somehow got out-of-sync with *sc4pac*'s internal state, this command may be able to fix that.
 
 Specifically, this command finds old `.sc4pac` subfolders that are not needed anymore and will delete them.
-Moreover, it detects missing `.sc4pac` subfolders and will mark the corresponding packages for re-installation with the next `sc4pac update`.
-
-Note that this command will _not_ detect when some files of a package are missing, if the `.sc4pac` package subfolder still exists. In that case, use `sc4pac reinstall` instead, for the affected package.
+Moreover, it detects missing or damaged `.sc4pac` subfolders and will mark the corresponding packages for re-installation with the next `sc4pac update`.
 
 **Example:**
 ```sh

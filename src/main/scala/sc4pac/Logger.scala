@@ -147,7 +147,7 @@ class CliLogger private (out: java.io.PrintStream, useColor: Boolean, isInteract
 
   def logRepairPlan(plan: Sc4pac.RepairPlan): Unit = {
     for ((mod, idx) <- plan.incompletePackages.zipWithIndex) {
-      log(s"(${idx+1}) " + mod.formattedDisplayString(gray, bold) + " " + cyanBold("[missing]"))
+      log(s"(${idx+1}) " + mod.formattedDisplayString(gray, bold) + " " + cyanBold("[damaged]"))
     }
     val offset = plan.incompletePackages.length
     for ((subpath, idx) <- plan.orphanFiles.zipWithIndex) {

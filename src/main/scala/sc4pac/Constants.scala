@@ -60,6 +60,7 @@ object Constants {
   val sc4pacGuiClientId = "sc4pacGUIxDI5NjY4MzE2MDQ5OTQ0"  // public info
   def accessTokenCookieName(hostPrefix: Boolean) = if (hostPrefix) "__Host-access_token" else "access-token"  // see https://datatracker.ietf.org/doc/html/draft-ietf-oauth-browser-based-apps#section-6.1.3.2
   val cookieExpirationTime = 5.days
+  val pkgHashMaxDepth = 20
 
   lazy val userAgent = {
     val majMinVersion = cli.BuildInfo.version.split("\\.", 3).take(2).mkString(".")
@@ -94,6 +95,7 @@ object Constants {
     true
   }
 
+  def isSc4FileType(path: os.BasePath): Boolean = sc4fileTypePattern.matcher(path.last).find()  // dat, sc4*, dll
   def isDll(path: os.Path): Boolean = path.last.toLowerCase(java.util.Locale.ENGLISH).endsWith(".dll")
   def isIni(path: os.Path): Boolean = path.last.toLowerCase(java.util.Locale.ENGLISH).endsWith(".ini")
 

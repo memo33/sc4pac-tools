@@ -34,7 +34,7 @@ object Commands {
       Fetcher.live
       ++ ProfileStorage.live
       ++ service.FileSystem.live
-    )
+    ) >+> Integrity.live
 
   // TODO strip escape sequences if jansi failed with a link error
   private[sc4pac] def gray(msg: String): String = s"${27.toChar}[90m" + msg + Console.RESET  // aka bright black
@@ -256,7 +256,7 @@ object Commands {
         _      <- if (plan.isUpToDate)
                     ZIO.succeed(logger.log("Looking good. No issues found."))
                   else for {
-                    _  <- ZIO.succeed(logger.log(f"There are broken packages in your Plugins:%n"))
+                    _  <- ZIO.succeed(logger.log(f"There are damaged packages in your Plugins:%n"))
                     _  <- ZIO.succeed(logger.logRepairPlan(plan))
                     _  <- ZIO.succeed(logger.log(""))
                   } yield ()
@@ -660,7 +660,7 @@ object Commands {
             }
             _ <- ZIO.foreachDiscard(regexWarnings ++ recipe.usedPatternWarnings(usedPatterns, BareAsset(ModuleName(assetData.assetId)), short = true)) { msg => ZIO.succeed(logger.warn(msg.value)) }
           } yield ())
-          runMainExit(task.provide(Staging.live, service.FileSystem.live, zio.ZLayer.succeed(CliLogger())), exit)
+          runMainExit(task.provide(Staging.live, Integrity.live, service.FileSystem.live, zio.ZLayer.succeed(CliLogger())), exit)
         case _ => error(caseapp.core.Error.Other("A single argument is needed: input-archive-file"))
       }
     }
@@ -844,11 +844,11 @@ object Commands {
       ZIO.logInfo(message).as(resp)
     })
 
-    def serve(options: ServerOptions, webAppDir: Option[(os.Path, java.net.URI)]): RIO[zio.Scope & service.FileSystem & TokenService & zio.Console & CliLogger & Fetcher & api.ProfileRepo & ProfileStorage, zio.Fiber[Throwable, Nothing]] = {
+    def serve(options: ServerOptions, webAppDir: Option[(os.Path, java.net.URI)]): RIO[zio.Scope & service.FileSystem & Integrity & TokenService & zio.Console & CliLogger & Fetcher & api.ProfileRepo & ProfileStorage, zio.Fiber[Throwable, Nothing]] = {
       def createPortOccupiedMsg(e: Throwable): sc4pac.error.PortOccupied =
         sc4pac.error.PortOccupied(s"Failed to run sc4pac server on port ${options.port}. ${e.getMessage}")
 
-      val serverTask: RIO[ServerFiber & service.FileSystem & TokenService & zio.Console & CliLogger & Fetcher & api.ProfileRepo & ProfileStorage, Nothing] = ZIO.serviceWithZIO[api.Api] { api =>
+      val serverTask: RIO[ServerFiber & service.FileSystem & Integrity & TokenService & zio.Console & CliLogger & Fetcher & api.ProfileRepo & ProfileStorage, Nothing] = ZIO.serviceWithZIO[api.Api] { api =>
         // Enabling CORS is important so that web browsers do not block the
         // request response for lack of the following response header:
         //     access-control-allow-origin: http://localhost:12345
@@ -889,7 +889,7 @@ object Commands {
             }
           )
           .zipRight(ZIO.never)  // keep server running indefinitely unless interrupted
-          .provideSome[ServerFiber & service.FileSystem & TokenService & Fetcher & ProfileStorage](
+          .provideSome[ServerFiber & service.FileSystem & Integrity & TokenService & Fetcher & ProfileStorage](
             zio.http.Server.defaultWith(config => config.port(options.port)
                 .requestStreaming(zio.http.Server.RequestStreaming.Enabled)  // enabling request streaming to avoid 413 "content too large" on large POST requests
               )
@@ -943,6 +943,7 @@ object Commands {
                                   .provideSome[zio.Scope & service.FileSystem](
                                     sc4pac.api.TokenService.live(zio.http.Credentials(Constants.sc4pacGuiClientId, clientSecret)),
                                     zio.ZLayer.succeed(zio.Console.ConsoleLive) >+> zio.ZLayer.fromFunction((console: zio.Console) => CliLogger(Some(console))),
+                                    Integrity.live,
                                     Fetcher.live,
                                     api.ProfileRepo.live,
                                     api.MultiProfileStorage.live,
