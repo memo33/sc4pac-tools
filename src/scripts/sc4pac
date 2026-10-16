@@ -11,6 +11,7 @@
 set -e
 # Find the location of this script, accounting for symlinks, see https://stackoverflow.com/a/246128
 SCRIPTDIR="$( cd -P "$( dirname "$(readlink -f "${BASH_SOURCE[0]}")" )" >/dev/null 2>&1 && pwd )"
+SC4PAC_JAR_DIR="${SC4PAC_JAR_DIR-"$SCRIPTDIR"}"
 
 #------------------------------------------------------------
 # Support for authentication to Simtropolis is provided using a personal token.
@@ -38,7 +39,7 @@ export SC4PAC_JAVA_OPTIONS="${SC4PAC_JAVA_OPTIONS-"-XX:+IgnoreUnrecognizedVMOpti
 # The environment variable `SC4PAC_MONO_CMD` is only needed on Linux and macOS.
 # If you happen to run this script on Windows without Mono installed, remove the environment variable.
 export SC4PAC_MONO_CMD="${SC4PAC_MONO_CMD-"mono"}"
-export SC4PAC_CICDEC_CMD="${SC4PAC_CICDEC_CMD-"${SCRIPTDIR}/cicdec/cicdec.exe"}"
+export SC4PAC_CICDEC_CMD="${SC4PAC_CICDEC_CMD-"$SCRIPTDIR/cicdec/cicdec.exe"}"
 
 #------------------------------------------------------------
 # Check if java is available or provide suitable exit code for the GUI.
@@ -48,4 +49,4 @@ then
     exit 55
 fi
 
-exec java $SC4PAC_JAVA_OPTIONS -jar "$SCRIPTDIR/sc4pac-cli.jar" "$@"
+exec java $SC4PAC_JAVA_OPTIONS -jar "$SC4PAC_JAR_DIR/sc4pac-cli.jar" "$@"
