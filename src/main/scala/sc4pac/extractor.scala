@@ -6,6 +6,7 @@ import org.apache.commons.compress.archivers.sevenz.{SevenZFile, SevenZArchiveEn
 import org.apache.commons.io.IOUtils
 import java.nio.file.StandardOpenOption
 import java.nio.charset.StandardCharsets
+import java.nio.channels.SeekableByteChannel
 import java.util.regex.Pattern
 import scala.collection.mutable.Builder
 import zio.{Chunk, NonEmptyChunk}
@@ -13,7 +14,8 @@ import zio.{Chunk, NonEmptyChunk}
 import sc4pac.JsonData as JD
 import JD.Warning
 import sc4pac.error.{ExtractionFailed, ChecksumError, NotADbpfFile, InvalidArchiveSubpath}
-import Extractor.{NoNestedExtraction, NestedExtraction, JarExtraction, Validated, ExtractedItem, ExtractionTask}
+import Extractor.{NoNestedExtraction, NestedExtraction, JarExtraction, Validated, ExtractedItem, ExtractionTask, ArchiveFormat}
+import Archive.EntryAccess
 
 object Extractor {
 
@@ -135,7 +137,7 @@ object Extractor {
             e.getMessage)
         }
       if (result.exitCode == 0) {
-        new WrappedFolder(targetDir)
+        Archive.WrappedFolder(targetDir)
       } else {
         throw new ExtractionFailed(s"""Failed to extract v$clickteamVersion Clickteam exe-installer "${file.getName}".""", result.out.text())
       }
@@ -144,86 +146,14 @@ object Extractor {
     }
   }
 
-  private[sc4pac] object WrappedArchive {
-    def apply(file: java.io.File, fallbackFilename: Option[String], stagingRoot: os.Path, logger: Logger, hints: Option[JD.ArchiveType]): WrappedArchive[?] = {
-      val lcNames: Seq[String] = Seq(file.getName.toLowerCase(java.util.Locale.ENGLISH)) ++ fallbackFilename.map(_.toLowerCase(java.util.Locale.ENGLISH))
-      if (lcNames.exists(_.endsWith(".exe")) && hints.exists(_.format.equalsIgnoreCase(JD.ArchiveType.clickteamFormat))) {
-        /* Clickteam installer */
-        val tempExtractionDir = os.temp.dir(stagingRoot, prefix = "exe", deleteOnExit = false)  // the parent stagingRoot is already temporary and will be deleted
-        tryExtractClickteam(file, tempExtractionDir, logger, clickteamVersion = hints.get.version)
-      } else if (lcNames.exists(_.endsWith(".exe")) || lcNames.exists(_.endsWith(".rar"))) {
-        /* NSIS installer or rar file (extractable with native 7zip) */
-        try {
-          import net.sf.sevenzipjbinding as SZ
-          native.Wrapped7zNative(file)
-        } catch {
-          case e: java.lang.UnsatisfiedLinkError =>  // some platforms may be unsupported, e.g. Apple arm
-            throw new ExtractionFailed(s"Failed to load native 7z library.", e.toString)
-        }
-      } else if (lcNames.exists(_.endsWith(".7z"))) {
-        /* pure 7zip file (using portable 7zip implementation for extraction) */
-        new Wrapped7z(SevenZFile.builder().setFile(file).get())
-      } else {
-        /* single file or zip or jar file */
-        filenameMatching(Constants.sc4fileTypePattern, file, fallbackFilename) match {
-          case Some(sc4Filename) =>
-            new WrappedNonarchive(os.Path(file.getAbsolutePath()), sc4Filename)  // single .dat/.sc4*/.dll file
-          case None =>
-            new WrappedZip(file, isJar = lcNames.exists(_.endsWith(".jar")))  // jar or zip file (default case in case file extension is not known)
-        }
-      }
-    }
-
-    private def filenameMatching(pattern: java.util.regex.Pattern, file: java.io.File, fallbackFilename: Option[String]): Option[String] = {
-      if (fallbackFilename.exists(filename => pattern.matcher(filename).find()))
-        fallbackFilename  // For remote files, fallbackFilename is extracted from HTTP header.
-      else if (pattern.matcher(file.getName).find())
-        Some(file.getName)  // For local `file://` files, we rely on correct file extensions instead.
-      else None
-    }
-
-  }
-
-  private[sc4pac] sealed trait WrappedArchive[A] extends AutoCloseable {
-    type PostProcessor[B] = (A, os.Path) => NonEmptyChunk[B]  // produces e.g. the validated extracted item and possibly additional items from a nested archive
-    /** Enumerate all entries contained in the archive. */
-    def iterateEntries: Iterator[A]
-    /** The stringified subpath of the entry within the archive. */
-    def getEntryPath(entry: A): String
-    def isDirectory(entry: A): Boolean
-    def isUnixSymlink(entry: A): Boolean
-    def canHaveNested: Boolean = true
-    /** Perform the actual extraction of the selected archive entries.
-      *
-      * Here, `entries` consists of a sequence of:
-      *   - an entry selected for extraction,
-      *   - the corresponding full target path for this entry.
-      *   - a post-processor (e.g. a validator verifying DLL checksums or DBPF file integrity (throws exception))
-      * The target paths are already mapped to discard redundant top-level
-      * directories, so can differ from what `getEntryPath` returned.
-      *
-      * Usually calls extractEntry as implementation.
-      */
-    def extractSelectedEntries[B](
-      entries: Chunk[(A, os.Path, PostProcessor[B])],
-      overwrite: Boolean,
-    ): Chunk[B] =
-      entries.flatMap { case (entry, target, postProcess) =>
-        if (overwrite || !os.exists(target)) {
-          extractEntry(entry, target, overwrite = overwrite)
-        }  // else file has already been extracted previously (this avoids re-extracting large nested archives)
-        postProcess(entry, target)
-      }
-
-    protected def extractEntry(entry: A, target: os.Path, overwrite: Boolean): Unit
-  }
+  enum ArchiveFormat { case Nonarchive, Zip, Jar, SevenZip, ClickteamExe, RarOrNsisExe }
 
   /** Selects entries from the archive that match the predicate, and extracts them to the destination directory.
     * Returns a list of extracted files (and potential files that did not need
     * to be extracted as they were already present in the destination directory).
     */
   class ExtractionTask[A](
-    archive: WrappedArchive[A],
+    archive: Archive[A],
     predicate: Extractor.Predicate,
     destination: os.Path,
     overwrite: Boolean,
@@ -238,21 +168,26 @@ object Extractor {
       } else {
         os.makeDir.all(destination)
         val resolveTargetPath = TargetPathResolver(entries.map(_._2), flatten = flatten)
-        val selected = entries.map { case (entry, subpath, validator) =>
-          val target = resolveTargetPath(destination, subpath)
-          (entry, target, (entry: A, target: os.Path) => {
-            NonEmptyChunk(validator.validate(target)) ++ (
-              nestingOpts match {
-                case NoNestedExtraction => Chunk.empty
-                case nestingOpts: NestedExtraction =>
-                  scala.util.Using.resource(nestingOpts.wrapper(target.toIO, fallbackFilename = None)) { nestedArchive =>
-                    nestingOpts.callback(nestedArchive)
-                  }
-              }
-            )
-          })
-        }
-        val extracted = archive.extractSelectedEntries(selected, overwrite = overwrite)
+        val extracted =
+          archive.visitSelectedEntries(entries)(_._1) { (entry, subpath, validator) =>
+            val target = resolveTargetPath(destination, subpath)
+            nestingOpts match {
+              case NoNestedExtraction =>
+                Archive.EntryAccess.ExtractFile(target, overwrite = overwrite, onComplete = target => Chunk(validator.validate(target)))
+              case nestingOpts: NestedExtraction =>
+                Archive.EntryAccess.WithByteChannel(
+                  use = { channel =>
+                    // currently validator is not called on channel (instead, WrappedZip checks CRC)
+                    logger.debug(s"Reading nested archive file directly from byte channel without extracting entire archive: ${subpath}")
+                    nestingOpts.callback(nestingOpts.wrapper(channel, filename = subpath.last))
+                  },
+                  fallback = Archive.EntryAccess.ExtractFile(target, overwrite = overwrite, onComplete = { target =>
+                    validator.validate(target)  // extracted nested archive file here does not need to be included in final result
+                    nestingOpts.callback(nestingOpts.wrapper(target.toIO, fallbackFilename = None))
+                  }),
+                )
+            }
+          }.flatten
         extracted
       }
     }
@@ -294,6 +229,10 @@ object Extractor {
     }
   }
 
+  sealed trait NestingOptions
+  case object NoNestedExtraction extends NestingOptions
+  class NestedExtraction(val wrapper: Extractor#ArchiveWrapper)(val callback: Archive[?] => Chunk[ExtractedItem]) extends NestingOptions
+
   class TargetPathResolver(entries: Seq[os.SubPath], flatten: Boolean) {
     private val mapper: os.SubPath => os.SubPath =
       if (flatten) {
@@ -309,171 +248,13 @@ object Extractor {
       destination / mapper(entryPath)
   }
 
-  // Wrapper for reading from normal folders. This could be useful if we're
-  // reading from the local filesystem, or if we're using third party tools -
-  // such as cicdec - for unzipping unknown archives.
-  private[sc4pac] class WrappedFolder(folder: os.Path) extends WrappedArchive[os.Path] {
-    def close(): Unit = {}
-    def iterateEntries = os.walk(folder).iterator
-    def getEntryPath(entry: os.Path) = entry.subRelativeTo(folder).toString
-    def isDirectory(entry: os.Path) = os.isDir(entry)
-    def isUnixSymlink(entry: os.Path) = os.isLink(entry)
-    protected def extractEntry(src: os.Path, target: os.Path, overwrite: Boolean): Unit = {
-      os.makeDir.all(target / os.up)
-      os.copy.over(src, target, replaceExisting = overwrite)
+  private def commonPrefix(p: os.SubPath, q: os.SubPath): os.SubPath = {
+    var i = 0
+    while (i < p.segments0.length && i < q.segments0.length && p.segments0(i) == q.segments0(i)) {
+      i += 1
     }
+    os.SubPath(p.segments0.take(i).toIndexedSeq)
   }
-
-  private lazy val CP437 = java.nio.charset.Charset.forName("CP437")
-
-  private[sc4pac] class WrappedZip(file: java.io.File, isJar: Boolean) extends WrappedArchive[ZipArchiveEntry] {
-    // See https://commons.apache.org/proper/commons-compress/zip.html#Encoding
-    // and https://github.com/memo33/sc4pac-tools/issues/51
-    // - Jar files always use UTF-8.
-    // - Zip files traditionally use only CP437, but will use UTF-8 if the "language encoding flag" is set,
-    //   regardless of the charset we choose here.
-    // - (Non-standard archivers might encode non-ASCII characters in other encodings,
-    //   such as the platform default, but that is non-standard and should be rare.)
-    private val archive: ZipFile = ZipFile.builder().setFile(file).setCharset(if (isJar) StandardCharsets.UTF_8 else CP437).get()
-    export archive.close
-    import scala.jdk.CollectionConverters.*
-    def iterateEntries = archive.getEntries.asScala
-    def getEntryPath(entry: ZipArchiveEntry): String = entry.getName
-    def isDirectory(entry: ZipArchiveEntry): Boolean = entry.isDirectory
-    def isUnixSymlink(entry: ZipArchiveEntry) = entry.isUnixSymlink
-    protected def extractEntry(entry: ZipArchiveEntry, target: os.Path, overwrite: Boolean): Unit =
-      extractEntryCommons(archive.getInputStream(entry), target, overwrite)
-  }
-
-  // A single .dat/.dll/.sc4* file that can just be copied to the target with a
-  // new name. The name of `file` itself is not meaningful as it comes from the URL in the file cache.
-  private[sc4pac] class WrappedNonarchive(file: os.Path, filename: String) extends WrappedArchive[os.Path] {
-    def close(): Unit = {}
-    def iterateEntries = Iterator(file)
-    def getEntryPath(entry: os.Path) = filename  // entry.last has no meaningful relevance
-    def isDirectory(entry: os.Path) = false
-    def isUnixSymlink(entry: os.Path) = false
-    override def canHaveNested = false
-    protected def extractEntry(src: os.Path, target: os.Path, overwrite: Boolean): Unit =
-      os.copy.over(src, target, replaceExisting = overwrite)
-  }
-
-  private[sc4pac] class Wrapped7z(archive: SevenZFile) extends WrappedArchive[SevenZArchiveEntry] {
-    export archive.close
-    import scala.jdk.CollectionConverters.*
-    def iterateEntries = archive.getEntries.iterator.asScala
-    def getEntryPath(entry: SevenZArchiveEntry): String = entry.getName
-    def isDirectory(entry: SevenZArchiveEntry): Boolean = entry.isDirectory
-    def isUnixSymlink(entry: SevenZArchiveEntry) = false
-    protected def extractEntry(entry: SevenZArchiveEntry, target: os.Path, overwrite: Boolean): Unit =
-      extractEntryCommons(archive.getInputStream(entry), target, overwrite)
-  }
-
-  def options(overwrite: Boolean) =
-    if (overwrite) Seq(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)
-    else Seq(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-
-  private def extractEntryCommons(entryIn: java.io.InputStream, target: os.Path, overwrite: Boolean): Unit = {
-    os.makeDir.all(target / os.up)  // prepares extraction (we know that entry refers to a file, not a directory)
-    scala.util.Using.resources(entryIn, java.nio.file.Files.newOutputStream(target.toNIO, options(overwrite)*)) { (in, out) =>
-      IOUtils.copy(in, out, Constants.bufferSizeExtract)
-      ()
-    }
-  }
-
-  private[sc4pac] object native {
-    import net.sf.sevenzipjbinding as SZ
-
-    object Wrapped7zNative {
-      def apply(file: java.io.File): Wrapped7zNative = {
-        val raf = new java.io.RandomAccessFile(file, "r")
-        val inArchive = SZ.SevenZip.openInArchive(null /*autodetect format*/, new SZ.impl.RandomAccessFileInStream(raf))
-        new native.Wrapped7zNative(raf, inArchive)
-      }
-    }
-    class Wrapped7zNative(raf: java.io.RandomAccessFile, archive: SZ.IInArchive) extends WrappedArchive[Int] {
-      def close() =
-        try {
-          archive.close()  // might not close raf, so manually close raf here
-        } finally {
-          raf.close()
-        }
-
-      def iterateEntries = (0 until archive.getNumberOfItems()).iterator
-      def getEntryPath(entry: Int) = archive.getProperty(entry, SZ.PropID.PATH).asInstanceOf[String]  // assumes that paths in archive are not null
-      def isDirectory(entry: Int) = archive.getProperty(entry, SZ.PropID.IS_FOLDER).asInstanceOf[Boolean]
-      def isUnixSymlink(entry: Int) = archive.getProperty(entry, SZ.PropID.SYM_LINK).asInstanceOf[Boolean]
-      protected def extractEntry(entry: Int, target: os.Path, overwrite: Boolean): Unit = throw new AssertionError
-
-      override def extractSelectedEntries[B](
-        entries: Chunk[(Int, os.Path, PostProcessor[B])],
-        overwrite: Boolean,
-      ): Chunk[B] = try {
-        val entriesMap: Map[Int, (Int, os.Path, PostProcessor[B])] = entries.iterator.map(t => t._1 -> t).toMap  // TODO this does not have linear complexity
-        val getPath: Int => os.Path = entriesMap(_)._2
-        val postprocessed = Chunk.newBuilder[B]
-        val needsPostprocessing = collection.mutable.Set.empty[Int]
-
-        archive.extract(entries.toArray.map(_._1), false, new SZ.IArchiveExtractCallback {
-          var index: Int = 0
-          var out: java.io.OutputStream = null
-
-          def getStream(index: Int, extractAskMode: SZ.ExtractAskMode) =
-            if (extractAskMode != SZ.ExtractAskMode.EXTRACT)
-              null
-            else {
-              val target = getPath(index)
-              needsPostprocessing += index  // sanity check only
-              if (!overwrite && os.exists(target)) {
-                null  // these must still be post-processed, e.g. for nested archives
-              } else {
-                os.makeDir.all(target / os.up)  // prepares extraction (we know that entry refers to a file, not a directory)
-                val out = java.nio.file.Files.newOutputStream(target.toNIO, options(overwrite)*)
-                this.index = index
-                this.out = out
-                new SZ.ISequentialOutStream {
-                  def write(data: Array[Byte]) = { out.write(data); data.length }
-                }
-              }
-            }
-
-          def prepareOperation(extractAskMode: SZ.ExtractAskMode): Unit = {}
-
-          def setOperationResult(extractOperationResult: SZ.ExtractOperationResult): Unit = {
-            var success = true
-            try {
-              if (out != null) out.close()
-            } catch {
-              case e: java.io.IOException =>
-                System.err.println(s"Failed to close extracted archive entry file: ${getPath(index)}.")
-                success = false
-            }
-            if (!success || extractOperationResult != SZ.ExtractOperationResult.OK) {
-              throw new SZ.SevenZipException(s"Extraction of archive entry failed: ${getPath(index)}.")
-            }
-            val (_, target, postprocess) = entriesMap(index)
-            postprocessed ++= postprocess(index, target)  // note that this can return more than one item, e.g. when extracting a nested archive
-            needsPostprocessing -= index
-          }
-
-          def setCompleted(complete: Long): Unit = {}  // TODO logging of progress
-          def setTotal(total: Long): Unit = {}
-        })
-
-        if (needsPostprocessing.nonEmpty) {
-          throw new ExtractionFailed("Some 7z archive entries were not post-processed. This should not happen.", s"Entries: ${needsPostprocessing.map(getPath)}")
-        }
-
-        postprocessed.result()
-      } catch {
-        case e: SZ.SevenZipException => throw new ExtractionFailed("7z-extraction failed.", e.getMessage)
-      }
-    }
-  }
-
-  sealed trait NestingOptions
-  case object NoNestedExtraction extends NestingOptions
-  class NestedExtraction(val wrapper: Extractor#ArchiveWrapper)(val callback: WrappedArchive[?] => Chunk[ExtractedItem]) extends NestingOptions
 
   /** This class contains information on how to extract a jar contained in a zip file.
     * The jarsDir is a temp directory unique to the containing zip file url.
@@ -489,14 +270,6 @@ object Extractor {
       )
       JarExtraction(jarsRoot / hash)
     }
-  }
-
-  private def commonPrefix(p: os.SubPath, q: os.SubPath): os.SubPath = {
-    var i = 0
-    while (i < p.segments0.length && i < q.segments0.length && p.segments0(i) == q.segments0(i)) {
-      i += 1
-    }
-    os.SubPath(p.segments0.take(i).toIndexedSeq)
   }
 
   /** A certificate to keep track of files whose checksums have been validated. */
@@ -542,6 +315,7 @@ object Extractor {
   }
 
   // Nested archives currently do not use checksums for validation. If desired, the outer archive should use a checksum instead.
+  // (When accessed via SeekableByteChannel, validator is not invoked either.)
   object NoopValidator extends Validator {
     def validate(path: os.Path): ExtractedItem = ExtractedItem(path, validated = None)
   }
@@ -550,15 +324,77 @@ object Extractor {
 
 class Extractor(logger: Logger, stagingRoot: os.Path) {
 
+  /** Creates an Archive instance from a file or byte channel, given some
+    * additional hints like Clickteam version or archive filenames.
+    */
   class ArchiveWrapper(hints: Option[JD.ArchiveType]) {
-    def apply(archive: java.io.File, fallbackFilename: Option[String]): Extractor.WrappedArchive[?] =
-      Extractor.WrappedArchive(archive, fallbackFilename, stagingRoot, logger, hints)
+    def apply(file: java.io.File, fallbackFilename: Option[String]): Archive[?] =
+      fromFormat(categorize(file.getName, fallbackFilename), file, fallbackFilename.getOrElse(file.getName))
+    def apply(channel: SeekableByteChannel, filename: String): Archive[?] =
+      fromFormat(categorize(filename, fallbackFilename = None), channel, filename)
+
+    private def fromFormat(format: ArchiveFormat, input: java.io.File | SeekableByteChannel, filename: String): Archive[?] = {
+      import ArchiveFormat.*
+      format match {
+        case Nonarchive =>
+          Archive.WrappedNonarchive(
+            input match { case file: java.io.File => os.Path(file.getAbsolutePath()); case channel: SeekableByteChannel => channel },
+            filename,
+          )
+        case Zip | Jar => Archive.WrappedZip(input, isJar = format == Jar)
+        case SevenZip => Archive.Wrapped7z(input)
+        case ClickteamExe =>
+          val file = input match {
+            case file: java.io.File => file
+            case channel: SeekableByteChannel =>
+              // We do not know the jarsDir here, so we create a unique temporary
+              // folder for the clickteam exe file. (This means we won't benefit from
+              // previous extractions of the same file.)
+              val file = os.temp.dir(stagingRoot, prefix = "exe", deleteOnExit = false) / filename  // the parent stagingRoot is already temporary and will be deleted
+              Archive.writeByteChannelToFile(channel, file, overwrite = true)
+              file.toIO
+          }
+          val tempExtractionDir = os.temp.dir(stagingRoot, prefix = "exe", deleteOnExit = false)  // the parent stagingRoot is already temporary and will be deleted
+          Extractor.tryExtractClickteam(file, tempExtractionDir, logger, clickteamVersion = hints.map(_.version).getOrElse(""))
+        case RarOrNsisExe =>
+          // If a platform does not support native 7z, this throws a RuntimeException
+          // caused by a SevenZipNativeInitializationException which we cannot
+          // reliably catch here, so just let it pass through with relevant info.
+          Archive.native.Wrapped7zNative(input)
+      }
+    }
+
+    private def categorize(filename: String, fallbackFilename: Option[String]): ArchiveFormat = {
+      val lcNames: Seq[String] = Seq(filename.toLowerCase(java.util.Locale.ENGLISH)) ++ fallbackFilename.map(_.toLowerCase(java.util.Locale.ENGLISH))
+      if (lcNames.exists(_.endsWith(".exe")) && hints.exists(_.format.equalsIgnoreCase(JD.ArchiveType.clickteamFormat))) {
+        ArchiveFormat.ClickteamExe
+      } else if (lcNames.exists(_.endsWith(".exe")) || lcNames.exists(_.endsWith(".rar"))) {
+        ArchiveFormat.RarOrNsisExe
+      } else if (lcNames.exists(_.endsWith(".7z"))) {
+        ArchiveFormat.SevenZip
+      } else {
+        filenameMatching(Constants.sc4fileTypePattern, filename, fallbackFilename) match {
+          case Some(_) => ArchiveFormat.Nonarchive
+          case None =>
+            if (lcNames.exists(_.endsWith(".jar"))) ArchiveFormat.Jar
+            else ArchiveFormat.Zip
+        }
+      }
+    }
+
+    private def filenameMatching(pattern: java.util.regex.Pattern, filename: String, fallbackFilename: Option[String]): Option[String] = {
+      if (fallbackFilename.exists(filename => pattern.matcher(filename).find()))
+        fallbackFilename  // For remote files, fallbackFilename is extracted from HTTP header.
+      else if (pattern.matcher(filename).find())
+        Some(filename)  // For local `file://` files, we rely on correct file extensions instead.
+      else None
+    }
   }
 
   /** Extracts files from the archive that match the inclusion/exclusion recipe, including one level of nested archives.
     * Returns the files that have been extracted and the patterns that have matched. */
   def extract(
-    archive: java.io.File,
+    archiveFile: java.io.File,
     fallbackFilename: Option[String],
     destination: os.Path,
     recipe: Extractor.InstallRecipe,
@@ -569,16 +405,16 @@ class Extractor(logger: Logger, stagingRoot: os.Path) {
     val (usedPatternsBuilder, predicate, nestedArchivePredicate) = recipe.makeAcceptancePredicates(validate = validate)  // tracks used patterns to warn about unused patterns
     val wrapper = ArchiveWrapper(hints)
     val extractedFiles =
-      scala.util.Using.resource(wrapper(archive, fallbackFilename)) { wrappedArchive =>
-        logger.debug(s"Archive type: ${wrappedArchive.getClass.getSimpleName}")
+      scala.util.Using.resource(wrapper(archiveFile, fallbackFilename)) { archive =>
+        logger.debug(s"Archive type: ${archive.getClass.getSimpleName}")
         (ExtractionTask(
-          wrappedArchive, predicate, destination, overwrite = true, flatten = false, logger, NoNestedExtraction,
+          archive, predicate, destination, overwrite = true, flatten = false, logger, NoNestedExtraction,
         ).run()
         ++ (jarExtractionOpt match {
-          case Some(jarExtraction) if wrappedArchive.canHaveNested =>
+          case Some(jarExtraction) if archive.canHaveNested =>
             logger.debug(s"Searching for nested archives:")
             ExtractionTask(
-              wrappedArchive, nestedArchivePredicate, destination = jarExtraction.jarsDir,
+              archive, nestedArchivePredicate, destination = jarExtraction.jarsDir,
               overwrite = false, flatten = true, logger,
               nestingOpts = NestedExtraction(wrapper) { wrappedNestedArchive =>
                 logger.debug(s"Extracting nested archive")
@@ -595,10 +431,10 @@ class Extractor(logger: Logger, stagingRoot: os.Path) {
     (extractedFiles, usedPatternsBuilder.result())
   } catch {
     case e: ExtractionFailed => throw e
-    case e: (NotADbpfFile | ChecksumError) => throw new ExtractionFailed(s"""Failed to extract "$archive".""", e.getMessage)
-    case e: InvalidArchiveSubpath => throw new ExtractionFailed(s"""Failed to read some file(s) from "$archive".""",
+    case e: (NotADbpfFile | ChecksumError) => throw new ExtractionFailed(s"""Failed to extract "$archiveFile".""", e.getMessage)
+    case e: InvalidArchiveSubpath => throw new ExtractionFailed(s"""Failed to read some file(s) from "$archiveFile".""",
       s"""The file "${e.path}" cannot be extracted. This can happen when a file name contains illegal characters. Please report the problem. Original error: ${e.getCause}""",
     )
-    case e: java.io.IOException => logger.debugPrintStackTrace(e); throw new ExtractionFailed(s"""Failed to extract "$archive".""", e.getMessage)
+    case e: java.io.IOException => logger.debugPrintStackTrace(e); throw new ExtractionFailed(s"""Failed to extract "$archiveFile".""", e.getMessage)
   }
 }

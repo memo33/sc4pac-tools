@@ -649,7 +649,7 @@ object Commands {
             (recipe, regexWarnings) = Extractor.InstallRecipe.fromAssetReference(assetData, variant = Map.empty)  // variant is not needed, as there aren't any conditionals in our dummy asset
             (_, usedPatterns) <- ZIO.attemptBlocking {
               Extractor(logger, stagingDirs.root).extract(
-                archive = archive,
+                archiveFile = archive,
                 fallbackFilename = None,
                 destination = destination,
                 recipe = recipe,

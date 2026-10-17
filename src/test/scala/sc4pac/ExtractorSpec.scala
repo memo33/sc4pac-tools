@@ -3,8 +3,10 @@ package io.github.memo33.sc4pac
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import net.sf.sevenzipjbinding as SZ
+import java.nio.channels.SeekableByteChannel
 
-import Extractor.{WrappedArchive, WrappedFolder, Wrapped7z, native, WrappedZip, WrappedNonarchive, NoNestedExtraction, NestedExtraction, ExtractedItem}
+import Extractor.{NoNestedExtraction, NestedExtraction, ExtractedItem, ExtractionTask}
+import Archive.{WrappedFolder, Wrapped7z, native, WrappedZip, WrappedNonarchive}
 import JsonData as JD
 
 class ExtractorSpec extends AnyWordSpec with Matchers {
@@ -93,14 +95,14 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
     predicate
   }
 
-  def extractByPredicate(wrappedArchive: WrappedArchive[?], destination: os.Path, predicate: Extractor.Predicate): zio.Chunk[ExtractedItem] =
-    Extractor.ExtractionTask(
+  def extractByPredicate(wrappedArchive: Archive[?], destination: os.Path, predicate: Extractor.Predicate): zio.Chunk[ExtractedItem] =
+    ExtractionTask(
       wrappedArchive, predicate, destination, overwrite = true, flatten = false, CliLogger(), NoNestedExtraction,
     ).run()
 
   "Extraction" should {
     "support mixed levels of subfolders (Clickteam/folder)" in withSampleFiles { (in, out, files) =>
-      val wrappedArchive = new WrappedFolder(in)  // Clickteam installers are first fully extracted into a folder which is then wrapped
+      val wrappedArchive = WrappedFolder(in)  // Clickteam installers are first fully extracted into a folder which is then wrapped
       extractByPredicate(wrappedArchive, out, createPredicate())
       os.exists(out).shouldBe(true)
       os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
@@ -110,7 +112,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
     "support mixed levels of subfolders (7z)" in withSampleFiles { (in, out, files) =>
       val archiveFile = in / os.up / "in.7z"
       createArchive(in, archiveFile, SZ.ArchiveFormat.SEVEN_ZIP)
-      val wrappedArchive = new Wrapped7z(org.apache.commons.compress.archivers.sevenz.SevenZFile.builder().setFile(archiveFile.toIO).get())
+      val wrappedArchive = Wrapped7z(archiveFile.toIO)
       extractByPredicate(wrappedArchive, out, createPredicate())
       os.exists(out).shouldBe(true)
       os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
@@ -150,7 +152,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         val archiveFile = in / os.up / s"in.$suffix"
         // os.zip(archiveFile, Seq(in))  // using SZ below instead allows setting encoding
         compressZipFile(in, archiveFile, encoding = if (suffix == "zip") "CP437" else "UTF-8")  // (fake test for .rar files)
-        val wrappedArchive = new WrappedZip(archiveFile.toIO, isJar = suffix != "zip")
+        val wrappedArchive = WrappedZip(archiveFile.toIO, isJar = suffix != "zip")
         extractByPredicate(wrappedArchive, out, createPredicate())
         os.exists(out).shouldBe(true)
         os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
@@ -160,7 +162,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
 
     "support plain files" in withSampleFiles { (in, out, files) =>
       for (f <- files) {
-        val wrappedArchive = new WrappedNonarchive(f, f.last)
+        val wrappedArchive = WrappedNonarchive(f, f.last)
         extractByPredicate(wrappedArchive, out, createPredicate())
       }
       os.exists(out).shouldBe(true)
@@ -212,7 +214,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
     }
 
     "not extract DLL with checksum error" in withSampleFiles { (in, out, files) =>
-      val wrappedArchive = new WrappedFolder(in)
+      val wrappedArchive = WrappedFolder(in)
       val assetRef2 = assetRef.copy(withChecksum = Seq(JD.IncludeWithChecksum("h.dll", JD.Checksum.stringToBytes("0000000000000000000000000000000000000000000000000000000000000000"))))
       intercept[Exception](
         extractByPredicate(wrappedArchive, out, createPredicate(assetRef2))
@@ -220,14 +222,14 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
     }
 
     "not extract DLL without checksum" in withSampleFiles { (in, out, files) =>
-      val wrappedArchive = new WrappedFolder(in)
+      val wrappedArchive = WrappedFolder(in)
       val assetRef2 = assetRef.copy(withChecksum = Seq.empty, include = Seq("h.dll"))
       extractByPredicate(wrappedArchive, out, createPredicate(assetRef2))
       os.exists(out).shouldBe(false)  // nothing matched, so out is not created
     }
 
     "not extract non-DBPF files" in withSampleFiles { (in, out, files) =>
-      val wrappedArchive = new WrappedFolder(in)
+      val wrappedArchive = WrappedFolder(in)
       val assetRef2 = assetRef.copy(withChecksum = Seq.empty, include = Seq("readme.txt"))
       extractByPredicate(wrappedArchive, out, createPredicate(assetRef2))
       os.exists(out).shouldBe(false)  // nothing matched, so out is not created
@@ -236,6 +238,44 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
     "not extract archive with checksum error" ignore {
       // this is a property of the FileCache/Downloader, not the Extractor, so needs to be tested elsewhere
       // See ApiSpecZIO: /update (invalid asset checksum)
+    }
+
+    "read uncompressed nested zip files directly without extracting" in withTempDir { (tmpDir) =>
+      val in = tmpDir / "in"
+      val archiveFile = in / "outer-with-stored-inner.zip"
+      util.Using.resource(getClass.getResourceAsStream(s"/${archiveFile.last}")) { input =>
+        os.write(archiveFile, input, createFolders = true)
+      }
+      val archive = Archive.WrappedZip(archiveFile.toIO, isJar = false)
+      val out = tmpDir / "out"
+      val predicate: Extractor.Predicate = (subpath) => Option.when(
+        subpath.last.endsWith(".zip") ||
+        subpath.last.endsWith(".7z") ||
+        subpath.last.endsWith(".exe") ||
+        subpath.last.endsWith(".dat")
+      )(Extractor.NoopValidator)
+      val logger = CliLogger()
+      val extractor = Extractor(logger, stagingRoot = out)
+      val wrapped = Seq.newBuilder[String]
+      val wrapper = new extractor.ArchiveWrapper(hints = None) {
+        override def apply(file: java.io.File, fallbackFilename: Option[String]): Archive[?] =
+          throw new AssertionError("should not create archive from file, but from channel")
+        override def apply(channel: SeekableByteChannel, filename: String): Archive[?] = {
+          wrapped += filename
+          super.apply(channel, filename)
+        }
+      }
+      val extracted: zio.Chunk[os.Path] =
+        ExtractionTask(
+          archive, predicate, destination = out, overwrite = false, flatten = true, logger,
+          nestingOpts = NestedExtraction(wrapper)(ExtractionTask(_,
+            predicate, destination = out, overwrite = true, flatten = false, logger, NoNestedExtraction,
+          ).run()),
+        ).run().map(_.path)
+      val expected = Seq("zip", "7z", "exe").map(fmt => out / s"hello-inside-stored-$fmt.dat").sorted
+      extracted.sorted.shouldBe(expected)
+      os.list(out).sorted.shouldBe(expected)
+      wrapped.result().sorted.shouldBe(Seq("zip", "7z", "exe").map(fmt => s"stored-inner-archive.$fmt").sorted)
     }
 
     "handle conditional variants" in {
