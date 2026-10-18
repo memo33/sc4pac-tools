@@ -108,7 +108,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
           ))
         case Some(art, blob, depAsset) =>
           val (recipe, regexWarnings) = Extractor.InstallRecipe.fromAssetReference(assetData, variant)
-          val extractor = new Extractor(logger)
+          val extractor = new Extractor(logger, stagingRoot = stagingDirs.root)
 
           def doExtract(fallbackFilename: Option[String]) = try {
             extractor.extract(
@@ -118,7 +118,6 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
               recipe,
               Some(Extractor.JarExtraction.fromUrl(art.url, jarsRoot = stagingDirs.nested)),
               hints = depAsset.archiveType,
-              stagingDirs.root,
               validate = true,
             )
           } catch { case e: error.ExtractionFailed =>

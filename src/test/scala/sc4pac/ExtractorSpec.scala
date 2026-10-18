@@ -4,7 +4,7 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import net.sf.sevenzipjbinding as SZ
 
-import Extractor.{WrappedArchive, WrappedFolder, Wrapped7z, native, WrappedZip, WrappedNonarchive}
+import Extractor.{WrappedArchive, WrappedFolder, Wrapped7z, native, WrappedZip, WrappedNonarchive, NoNestedExtraction, NestedExtraction, ExtractedItem}
 import JsonData as JD
 
 class ExtractorSpec extends AnyWordSpec with Matchers {
@@ -93,10 +93,15 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
     predicate
   }
 
+  def extractByPredicate(wrappedArchive: WrappedArchive[?], destination: os.Path, predicate: Extractor.Predicate): zio.Chunk[ExtractedItem] =
+    Extractor.ExtractionTask(
+      wrappedArchive, predicate, destination, overwrite = true, flatten = false, CliLogger(), NoNestedExtraction,
+    ).run()
+
   "Extraction" should {
     "support mixed levels of subfolders (Clickteam/folder)" in withSampleFiles { (in, out, files) =>
       val wrappedArchive = new WrappedFolder(in)  // Clickteam installers are first fully extracted into a folder which is then wrapped
-      wrappedArchive.extractByPredicate(out, createPredicate(), overwrite = true, flatten = false, CliLogger())
+      extractByPredicate(wrappedArchive, out, createPredicate())
       os.exists(out).shouldBe(true)
       os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
         .shouldBe(files.map(_.subRelativeTo(in / "common" / "prefix")).sorted)
@@ -106,7 +111,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       val archiveFile = in / os.up / "in.7z"
       createArchive(in, archiveFile, SZ.ArchiveFormat.SEVEN_ZIP)
       val wrappedArchive = new Wrapped7z(org.apache.commons.compress.archivers.sevenz.SevenZFile.builder().setFile(archiveFile.toIO).get())
-      wrappedArchive.extractByPredicate(out, createPredicate(), overwrite = true, flatten = false, CliLogger())
+      extractByPredicate(wrappedArchive, out, createPredicate())
       os.exists(out).shouldBe(true)
       os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
         .shouldBe(files.map(_.subRelativeTo(in / "common" / "prefix")).sorted)
@@ -117,7 +122,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         val archiveFile = in / os.up / s"in.$suffix"
         createArchive(in, archiveFile, format)
         val wrappedArchive = native.Wrapped7zNative(archiveFile.toIO)
-        wrappedArchive.extractByPredicate(out, createPredicate(), overwrite = true, flatten = false, CliLogger())
+        extractByPredicate(wrappedArchive, out, createPredicate())
         os.exists(out).shouldBe(true)
         os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
           .shouldBe(files.map(_.subRelativeTo(in / "common" / "prefix")).sorted)
@@ -146,7 +151,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         // os.zip(archiveFile, Seq(in))  // using SZ below instead allows setting encoding
         compressZipFile(in, archiveFile, encoding = if (suffix == "zip") "CP437" else "UTF-8")  // (fake test for .rar files)
         val wrappedArchive = new WrappedZip(archiveFile.toIO, isJar = suffix != "zip")
-        wrappedArchive.extractByPredicate(out, createPredicate(), overwrite = true, flatten = false, CliLogger())
+        extractByPredicate(wrappedArchive, out, createPredicate())
         os.exists(out).shouldBe(true)
         os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
           .shouldBe(files.map(_.subRelativeTo(in / "common" / "prefix")).sorted)
@@ -156,7 +161,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
     "support plain files" in withSampleFiles { (in, out, files) =>
       for (f <- files) {
         val wrappedArchive = new WrappedNonarchive(f, f.last)
-        wrappedArchive.extractByPredicate(out, createPredicate(), overwrite = true, flatten = false, CliLogger())
+        extractByPredicate(wrappedArchive, out, createPredicate())
       }
       os.exists(out).shouldBe(true)
       os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
@@ -178,8 +183,8 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         os.makeDir.all(jarsDir)
 
         val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
-        Extractor(CliLogger())
-          .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, Some(Extractor.JarExtraction(jarsDir)), hints = None, stagingRoot = out, validate = true)
+        Extractor(CliLogger(), stagingRoot = out)
+          .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, Some(Extractor.JarExtraction(jarsDir)), hints = None, validate = true)
 
         os.exists(out).shouldBe(true)
         os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
@@ -200,8 +205,8 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       os.makeDir.all(jarsDir)
 
       val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
-      Extractor(CliLogger())
-        .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, Some(Extractor.JarExtraction(jarsDir)), hints = None, stagingRoot = out, validate = true)
+      Extractor(CliLogger(), stagingRoot = out)
+        .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, Some(Extractor.JarExtraction(jarsDir)), hints = None, validate = true)
 
       os.exists(out).shouldBe(false)
     }
@@ -210,21 +215,21 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       val wrappedArchive = new WrappedFolder(in)
       val assetRef2 = assetRef.copy(withChecksum = Seq(JD.IncludeWithChecksum("h.dll", JD.Checksum.stringToBytes("0000000000000000000000000000000000000000000000000000000000000000"))))
       intercept[Exception](
-        wrappedArchive.extractByPredicate(out, createPredicate(assetRef2), overwrite = true, flatten = false, CliLogger())
+        extractByPredicate(wrappedArchive, out, createPredicate(assetRef2))
       ) shouldBe a[error.ChecksumError]
     }
 
     "not extract DLL without checksum" in withSampleFiles { (in, out, files) =>
       val wrappedArchive = new WrappedFolder(in)
       val assetRef2 = assetRef.copy(withChecksum = Seq.empty, include = Seq("h.dll"))
-      wrappedArchive.extractByPredicate(out, createPredicate(assetRef2), overwrite = true, flatten = false, CliLogger())
+      extractByPredicate(wrappedArchive, out, createPredicate(assetRef2))
       os.exists(out).shouldBe(false)  // nothing matched, so out is not created
     }
 
     "not extract non-DBPF files" in withSampleFiles { (in, out, files) =>
       val wrappedArchive = new WrappedFolder(in)
       val assetRef2 = assetRef.copy(withChecksum = Seq.empty, include = Seq("readme.txt"))
-      wrappedArchive.extractByPredicate(out, createPredicate(assetRef2), overwrite = true, flatten = false, CliLogger())
+      extractByPredicate(wrappedArchive, out, createPredicate(assetRef2))
       os.exists(out).shouldBe(false)  // nothing matched, so out is not created
     }
 

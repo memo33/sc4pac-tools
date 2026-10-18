@@ -8,11 +8,12 @@ import java.nio.file.StandardOpenOption
 import java.nio.charset.StandardCharsets
 import java.util.regex.Pattern
 import scala.collection.mutable.Builder
-import zio.Chunk
+import zio.{Chunk, NonEmptyChunk}
 
 import sc4pac.JsonData as JD
 import JD.Warning
 import sc4pac.error.{ExtractionFailed, ChecksumError, NotADbpfFile, InvalidArchiveSubpath}
+import Extractor.{NoNestedExtraction, NestedExtraction, JarExtraction, Validated, ExtractedItem, ExtractionTask}
 
 object Extractor {
 
@@ -184,6 +185,7 @@ object Extractor {
   }
 
   private[sc4pac] sealed trait WrappedArchive[A] extends AutoCloseable {
+    type PostProcessor[B] = (A, os.Path) => NonEmptyChunk[B]  // produces e.g. the validated extracted item and possibly additional items from a nested archive
     /** Enumerate all entries contained in the archive. */
     def iterateEntries: Iterator[A]
     /** The stringified subpath of the entry within the archive. */
@@ -196,39 +198,73 @@ object Extractor {
       * Here, `entries` consists of a sequence of:
       *   - an entry selected for extraction,
       *   - the corresponding full target path for this entry.
-      *   - a validator verifying DLL checksums or DBPF file integrity (throws exception)
+      *   - a post-processor (e.g. a validator verifying DLL checksums or DBPF file integrity (throws exception))
       * The target paths are already mapped to discard redundant top-level
       * directories, so can differ from what `getEntryPath` returned.
       *
       * Usually calls extractEntry as implementation.
       */
-    def extractSelectedEntries(entries: Chunk[(A, os.Path, Validator)], overwrite: Boolean): Chunk[ExtractedItem] =
-      entries.map { case (entry, target, validator) =>
-        extractEntry(entry, target, overwrite = overwrite)
-        validator.validate(target)
+    def extractSelectedEntries[B](
+      entries: Chunk[(A, os.Path, PostProcessor[B])],
+      overwrite: Boolean,
+    ): Chunk[B] =
+      entries.flatMap { case (entry, target, postProcess) =>
+        if (overwrite || !os.exists(target)) {
+          extractEntry(entry, target, overwrite = overwrite)
+        }  // else file has already been extracted previously (this avoids re-extracting large nested archives)
+        postProcess(entry, target)
       }
 
     protected def extractEntry(entry: A, target: os.Path, overwrite: Boolean): Unit
+  }
 
-    /** Extract the zip archive: filter the entries by a predicate, strip the
-      * common prefix from all paths for a more flattened folder structure, and
-      * optionally overwrite existing files.
-      */
-    def extractByPredicate(
-      destination: os.Path,
-      predicate: Extractor.Predicate,
-      overwrite: Boolean,
-      flatten: Boolean,
-      logger: Logger,
-    ): Chunk[ExtractedItem] = {
-      // first we read the acceptable file names contained in the zip file
-      val entries: Chunk[(A, os.SubPath, Validator)] = iterateEntries
+  /** Selects entries from the archive that match the predicate, and extracts them to the destination directory.
+    * Returns a list of extracted files (and potential files that did not need
+    * to be extracted as they were already present in the destination directory).
+    */
+  class ExtractionTask[A](
+    archive: WrappedArchive[A],
+    predicate: Extractor.Predicate,
+    destination: os.Path,
+    overwrite: Boolean,
+    flatten: Boolean,
+    logger: Logger,
+    nestingOpts: NestingOptions,
+  ) {
+    def run(): Chunk[ExtractedItem] = {
+      val entries = filterEntries()
+      if (entries.isEmpty) {
+        Chunk.empty  // nothing to extract
+      } else {
+        os.makeDir.all(destination)
+        val resolveTargetPath = TargetPathResolver(entries.map(_._2), flatten = flatten)
+        val selected = entries.map { case (entry, subpath, validator) =>
+          val target = resolveTargetPath(destination, subpath)
+          (entry, target, (entry: A, target: os.Path) => {
+            NonEmptyChunk(validator.validate(target)) ++ (
+              nestingOpts match {
+                case NoNestedExtraction => Chunk.empty
+                case nestingOpts: NestedExtraction =>
+                  scala.util.Using.resource(nestingOpts.wrapper(target.toIO, fallbackFilename = None)) { nestedArchive =>
+                    nestingOpts.callback(nestedArchive)
+                  }
+              }
+            )
+          })
+        }
+        val extracted = archive.extractSelectedEntries(selected, overwrite = overwrite)
+        extracted
+      }
+    }
+
+    private def filterEntries(): Chunk[(A, os.SubPath, Validator)] = {
+      archive.iterateEntries
         .flatMap { entry =>
-          val relativePathString = getEntryPath(entry)
+          val relativePathString = archive.getEntryPath(entry)
           val subPathOpt =  // sanitized entry path
             if (relativePathString.isEmpty || relativePathString.startsWith("/") || relativePathString.startsWith("""\""")) {
               None
-            } else if (isUnixSymlink(entry)) {  // skip symlinks as precaution
+            } else if (archive.isUnixSymlink(entry)) {  // skip symlinks as precaution
               None
             } else try {
               Some(os.SubPath(relativePathString))
@@ -246,7 +282,7 @@ object Extractor {
           subPathOpt.map(entry -> _)
         }
         .flatMap { (entry, path) =>
-          if (isDirectory(entry)) {
+          if (archive.isDirectory(entry)) {
             None
           } else {
             val validatorOpt = predicate(path)
@@ -255,34 +291,22 @@ object Extractor {
           }
         }
         .to(Chunk)
-
-      if (entries.isEmpty) {
-        Chunk.empty  // nothing to extract
-      } else {
-        // map zip entry names to file names (within destination directory)
-        val mapper: os.SubPath => os.SubPath = if (flatten) {
-          (subpath) => subpath.subRelativeTo(subpath / os.up)  // keep just filename
-        } else {
-          // determine the prefix common to all files, so we can strip it for a semi-flattened folder structure
-          val prefix: os.SubPath =
-            if (entries.lengthCompare(1) == 0) entries.head._2 / os.up
-            else entries.iterator.map(_._2).reduceLeft(Extractor.commonPrefix)
-          (subpath) => subpath.subRelativeTo(prefix)
-        }
-
-        os.makeDir.all(destination)
-        val (preexisting, selected) =
-          entries.partitionMap { case (entry, subpath, validator) =>
-            val target = destination / mapper(subpath)
-            if (!overwrite && os.exists(target))
-              Left(validator.validate(target))  // file has already been extracted previously (this avoids re-extracting large nested archives)
-            else
-              Right((entry, target, validator))
-          }
-        val extracted = extractSelectedEntries(selected, overwrite)
-        extracted ++ preexisting
-      }
     }
+  }
+
+  class TargetPathResolver(entries: Seq[os.SubPath], flatten: Boolean) {
+    private val mapper: os.SubPath => os.SubPath =
+      if (flatten) {
+        (subpath) => subpath.subRelativeTo(subpath / os.up)  // keep just filename
+      } else {
+        // determine the prefix common to all files, so we can strip it for a semi-flattened folder structure
+        val prefix: os.SubPath =
+          if (entries.lengthCompare(1) == 0) entries.head / os.up
+          else entries.iterator.reduceLeft(Extractor.commonPrefix)
+        (subpath) => subpath.subRelativeTo(prefix)
+      }
+    def apply(destination: os.Path, entryPath: os.SubPath): os.Path =
+      destination / mapper(entryPath)
   }
 
   // Wrapper for reading from normal folders. This could be useful if we're
@@ -381,10 +405,14 @@ object Extractor {
       def isUnixSymlink(entry: Int) = archive.getProperty(entry, SZ.PropID.SYM_LINK).asInstanceOf[Boolean]
       protected def extractEntry(entry: Int, target: os.Path, overwrite: Boolean): Unit = throw new AssertionError
 
-      override def extractSelectedEntries(entries: Chunk[(Int, os.Path, Validator)], overwrite: Boolean): Chunk[ExtractedItem] = try {
-        val entriesMap: Map[Int, (Int, os.Path, Validator)] = entries.iterator.map(t => t._1 -> t).toMap  // TODO this does not have linear complexity
+      override def extractSelectedEntries[B](
+        entries: Chunk[(Int, os.Path, PostProcessor[B])],
+        overwrite: Boolean,
+      ): Chunk[B] = try {
+        val entriesMap: Map[Int, (Int, os.Path, PostProcessor[B])] = entries.iterator.map(t => t._1 -> t).toMap  // TODO this does not have linear complexity
         val getPath: Int => os.Path = entriesMap(_)._2
-        val validated = Chunk.newBuilder[ExtractedItem]
+        val postprocessed = Chunk.newBuilder[B]
+        val needsPostprocessing = collection.mutable.Set.empty[Int]
 
         archive.extract(entries.toArray.map(_._1), false, new SZ.IArchiveExtractCallback {
           var index: Int = 0
@@ -394,12 +422,18 @@ object Extractor {
             if (extractAskMode != SZ.ExtractAskMode.EXTRACT)
               null
             else {
-              os.makeDir.all(getPath(index) / os.up)  // prepares extraction (we know that entry refers to a file, not a directory)
-              val out = java.nio.file.Files.newOutputStream(getPath(index).toNIO, options(overwrite)*)
-              this.index = index
-              this.out = out
-              new SZ.ISequentialOutStream {
-                def write(data: Array[Byte]) = { out.write(data); data.length }
+              val target = getPath(index)
+              needsPostprocessing += index  // sanity check only
+              if (!overwrite && os.exists(target)) {
+                null  // these must still be post-processed, e.g. for nested archives
+              } else {
+                os.makeDir.all(target / os.up)  // prepares extraction (we know that entry refers to a file, not a directory)
+                val out = java.nio.file.Files.newOutputStream(target.toNIO, options(overwrite)*)
+                this.index = index
+                this.out = out
+                new SZ.ISequentialOutStream {
+                  def write(data: Array[Byte]) = { out.write(data); data.length }
+                }
               }
             }
 
@@ -417,20 +451,29 @@ object Extractor {
             if (!success || extractOperationResult != SZ.ExtractOperationResult.OK) {
               throw new SZ.SevenZipException(s"Extraction of archive entry failed: ${getPath(index)}.")
             }
-            val (_, target, validator) = entriesMap(index)
-            validated += validator.validate(target)
+            val (_, target, postprocess) = entriesMap(index)
+            postprocessed ++= postprocess(index, target)  // note that this can return more than one item, e.g. when extracting a nested archive
+            needsPostprocessing -= index
           }
 
           def setCompleted(complete: Long): Unit = {}  // TODO logging of progress
           def setTotal(total: Long): Unit = {}
         })
 
-        validated.result()
+        if (needsPostprocessing.nonEmpty) {
+          throw new ExtractionFailed("Some 7z archive entries were not post-processed. This should not happen.", s"Entries: ${needsPostprocessing.map(getPath)}")
+        }
+
+        postprocessed.result()
       } catch {
         case e: SZ.SevenZipException => throw new ExtractionFailed("7z-extraction failed.", e.getMessage)
       }
     }
   }
+
+  sealed trait NestingOptions
+  case object NoNestedExtraction extends NestingOptions
+  class NestedExtraction(val wrapper: Extractor#ArchiveWrapper)(val callback: WrappedArchive[?] => Chunk[ExtractedItem]) extends NestingOptions
 
   /** This class contains information on how to extract a jar contained in a zip file.
     * The jarsDir is a temp directory unique to the containing zip file url.
@@ -505,7 +548,12 @@ object Extractor {
 
 }
 
-class Extractor(logger: Logger) {
+class Extractor(logger: Logger, stagingRoot: os.Path) {
+
+  class ArchiveWrapper(hints: Option[JD.ArchiveType]) {
+    def apply(archive: java.io.File, fallbackFilename: Option[String]): Extractor.WrappedArchive[?] =
+      Extractor.WrappedArchive(archive, fallbackFilename, stagingRoot, logger, hints)
+  }
 
   /** Extracts files from the archive that match the inclusion/exclusion recipe, including one level of nested archives.
     * Returns the files that have been extracted and the patterns that have matched. */
@@ -514,31 +562,37 @@ class Extractor(logger: Logger) {
     fallbackFilename: Option[String],
     destination: os.Path,
     recipe: Extractor.InstallRecipe,
-    jarExtractionOpt: Option[Extractor.JarExtraction],
+    jarExtractionOpt: Option[JarExtraction],
     hints: Option[JD.ArchiveType],
-    stagingRoot: os.Path,
     validate: Boolean,
-  ): (Chunk[Extractor.ExtractedItem], Set[Pattern]) = try {
-    val (usedPatternsBuilder, predicate, predicateNested) = recipe.makeAcceptancePredicates(validate = validate)  // tracks used patterns to warn about unused patterns
-    val extractedFilesBuilder = Chunk.newBuilder[Extractor.ExtractedItem]
-    scala.util.Using.resource(Extractor.WrappedArchive(archive, fallbackFilename, stagingRoot, logger, hints)) { wrappedArchive =>
-      logger.debug(s"Archive type: ${wrappedArchive.getClass.getSimpleName}")
-      // first extract just the main files
-      extractedFilesBuilder ++= wrappedArchive.extractByPredicate(destination, predicate, overwrite = true, flatten = false, logger)
-      // additionally, extract jar files/nested archives contained in the zip file to a temporary location
-      for (Extractor.JarExtraction(jarsDir) <- jarExtractionOpt if wrappedArchive.canHaveNested) {
-        logger.debug(s"Searching for nested archives:")
-        val jarFiles = wrappedArchive.extractByPredicate(jarsDir, predicateNested, overwrite = false, flatten = true, logger)  // overwrite=false, as we want to extract any given jar only once per staging process
-        // finally extract the jar files themselves (without recursively extracting jars contained inside)
-        for (jarFile <- jarFiles) {
-          logger.debug(s"Extracting nested archive ${jarFile.path.last}")
-          val (fs, ps) = extract(jarFile.path.toIO, fallbackFilename = None, destination, recipe, jarExtractionOpt = None, hints, stagingRoot = stagingRoot, validate = validate)
-          extractedFilesBuilder ++= fs
-          usedPatternsBuilder ++= ps
-        }
+  ): (Chunk[ExtractedItem], Set[Pattern]) = try {
+    val (usedPatternsBuilder, predicate, nestedArchivePredicate) = recipe.makeAcceptancePredicates(validate = validate)  // tracks used patterns to warn about unused patterns
+    val wrapper = ArchiveWrapper(hints)
+    val extractedFiles =
+      scala.util.Using.resource(wrapper(archive, fallbackFilename)) { wrappedArchive =>
+        logger.debug(s"Archive type: ${wrappedArchive.getClass.getSimpleName}")
+        (ExtractionTask(
+          wrappedArchive, predicate, destination, overwrite = true, flatten = false, logger, NoNestedExtraction,
+        ).run()
+        ++ (jarExtractionOpt match {
+          case Some(jarExtraction) if wrappedArchive.canHaveNested =>
+            logger.debug(s"Searching for nested archives:")
+            ExtractionTask(
+              wrappedArchive, nestedArchivePredicate, destination = jarExtraction.jarsDir,
+              overwrite = false, flatten = true, logger,
+              nestingOpts = NestedExtraction(wrapper) { wrappedNestedArchive =>
+                logger.debug(s"Extracting nested archive")
+                val extractedNestedFiles = ExtractionTask(
+                  wrappedNestedArchive, predicate, destination, overwrite = true, flatten = false, logger, NoNestedExtraction,
+                ).run()
+                logger.debug(s"Finished extracting nested archive")
+                extractedNestedFiles
+              },
+            ).run()
+          case _ /*NoNestedExtraction*/ => Chunk.empty
+        }))
       }
-    }
-    (extractedFilesBuilder.result(), usedPatternsBuilder.result())
+    (extractedFiles, usedPatternsBuilder.result())
   } catch {
     case e: ExtractionFailed => throw e
     case e: (NotADbpfFile | ChecksumError) => throw new ExtractionFailed(s"""Failed to extract "$archive".""", e.getMessage)
