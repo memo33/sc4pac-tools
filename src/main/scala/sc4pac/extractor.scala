@@ -14,7 +14,7 @@ import zio.{Chunk, NonEmptyChunk}
 import sc4pac.JsonData as JD
 import JD.Warning
 import sc4pac.error.{ExtractionFailed, ChecksumError, NotADbpfFile, InvalidArchiveSubpath}
-import Extractor.{NoNestedExtraction, NestedExtraction, JarExtraction, Validated, ExtractedItem, ExtractionTask, ArchiveFormat}
+import Extractor.{JarExtraction, Validated, ExtractedItem, ExtractionTask, NestedArchivesExtractionTask, ArchiveFormat}
 import Archive.EntryAccess
 
 object Extractor {
@@ -152,90 +152,114 @@ object Extractor {
     * Returns a list of extracted files (and potential files that did not need
     * to be extracted as they were already present in the destination directory).
     */
-  class ExtractionTask[A](
-    archive: Archive[A],
+  class ExtractionTask(
     predicate: Extractor.Predicate,
     destination: os.Path,
-    overwrite: Boolean,
-    flatten: Boolean,
     logger: Logger,
-    nestingOpts: NestingOptions,
   ) {
-    def run(): Chunk[ExtractedItem] = {
-      val entries = filterEntries()
+    val overwrite = true
+    val flatten = false
+
+    def run[A](archive: Archive[A]): Chunk[ExtractedItem] = {
+      val entries = selectEntries(archive)
       if (entries.isEmpty) {
         Chunk.empty  // nothing to extract
       } else {
         os.makeDir.all(destination)
-        val resolveTargetPath = TargetPathResolver(entries.map(_._2), flatten = flatten)
-        val extracted =
-          archive.visitSelectedEntries(entries)(_._1) { (entry, subpath, validator) =>
-            val target = resolveTargetPath(destination, subpath)
-            nestingOpts match {
-              case NoNestedExtraction =>
-                Archive.EntryAccess.ExtractFile(target, overwrite = overwrite, onComplete = target => Chunk(validator.validate(target)))
-              case nestingOpts: NestedExtraction =>
-                Archive.EntryAccess.WithByteChannel(
-                  use = { channel =>
-                    // currently validator is not called on channel (instead, WrappedZip checks CRC)
-                    logger.debug(s"Reading nested archive file directly from byte channel without extracting entire archive: ${subpath}")
-                    nestingOpts.callback(nestingOpts.wrapper(channel, filename = subpath.last))
-                  },
-                  fallback = Archive.EntryAccess.ExtractFile(target, overwrite = overwrite, onComplete = { target =>
-                    validator.validate(target)  // extracted nested archive file here does not need to be included in final result
-                    nestingOpts.callback(nestingOpts.wrapper(target.toIO, fallbackFilename = None))
-                  }),
-                )
-            }
-          }.flatten
+        val extracted = archive.visitSelectedEntries(entries)(_.entry)(handleVisitedEntry).flatten
         extracted
       }
     }
 
-    private def filterEntries(): Chunk[(A, os.SubPath, Validator)] = {
-      archive.iterateEntries
-        .flatMap { entry =>
-          val relativePathString = archive.getEntryPath(entry)
-          val subPathOpt =  // sanitized entry path
-            if (relativePathString.isEmpty || relativePathString.startsWith("/") || relativePathString.startsWith("""\""")) {
-              None
-            } else if (archive.isUnixSymlink(entry)) {  // skip symlinks as precaution
-              None
-            } else try {
-              Some(os.SubPath(relativePathString))
-            } catch { case e: (IllegalArgumentException | java.io.IOException) =>
-              // Note that SubPath creation can fail here (on Windows) even for
-              // files that we do not select for extraction later on.
-              // This can happen if file names use an unknown encoding, see #51, so it's safer to throw an exception.
-              // In some cases this can also fail later on with an ExtractionFailed, e.g. on Linux, when SubPath creation
-              // succeeds, but the file system triggers an error later on during extraction.
-              throw new InvalidArchiveSubpath(path = relativePathString, cause = e)
+    protected def handleVisitedEntry[A](entry: PlannedEntry[A]): Archive.EntryAccess[Chunk[ExtractedItem]] =
+      Archive.EntryAccess.ExtractFile(entry.target, overwrite = overwrite, onComplete = { target =>
+        Chunk(entry.validator.validate(target))
+      })
+
+    private def selectEntries[A](archive: Archive[A]): Chunk[PlannedEntry[A]] = {
+      val selected =
+        archive.iterateEntries
+          .flatMap { entry =>
+            val relativePathString = archive.getEntryPath(entry)
+            val subPathOpt =  // sanitized entry path
+              if (relativePathString.isEmpty || relativePathString.startsWith("/") || relativePathString.startsWith("""\""")) {
+                None
+              } else if (archive.isUnixSymlink(entry)) {  // skip symlinks as precaution
+                None
+              } else try {
+                Some(os.SubPath(relativePathString))
+              } catch { case e: (IllegalArgumentException | java.io.IOException) =>
+                // Note that SubPath creation can fail here (on Windows) even for
+                // files that we do not select for extraction later on.
+                // This can happen if file names use an unknown encoding, see #51, so it's safer to throw an exception.
+                // In some cases this can also fail later on with an ExtractionFailed, e.g. on Linux, when SubPath creation
+                // succeeds, but the file system triggers an error later on during extraction.
+                throw new InvalidArchiveSubpath(path = relativePathString, cause = e)
+              }
+            if (!subPathOpt.isDefined) {
+              logger.debug(s"""Ignoring disallowed archive entry path "$relativePathString".""")
             }
-          if (!subPathOpt.isDefined) {
-            logger.debug(s"""Ignoring disallowed archive entry path "$relativePathString".""")
+            subPathOpt.map(entry -> _)
           }
-          subPathOpt.map(entry -> _)
-        }
-        .flatMap { (entry, path) =>
-          if (archive.isDirectory(entry)) {
-            None
-          } else {
-            val validatorOpt = predicate(path)
-            logger.extractingArchiveEntry(path, validatorOpt.isDefined)
-            validatorOpt.map((entry, path, _))
+          .flatMap { (entry, subpath) =>
+            if (archive.isDirectory(entry)) {
+              None
+            } else {
+              val validatorOpt = predicate(subpath)
+              logger.extractingArchiveEntry(subpath, validatorOpt.isDefined)
+              validatorOpt.map((entry, subpath, _))
+            }
           }
-        }
-        .to(Chunk)
+          .to(Chunk)
+      val resolveTargetPath = TargetPathResolver(selected.map(_._2), flatten = flatten)
+      selected.map { (entry, subpath, validator) =>
+        val target = resolveTargetPath(destination, subpath)
+        PlannedEntry(entry, subpath, target, validator)
+      }
     }
   }
 
-  sealed trait NestingOptions
-  case object NoNestedExtraction extends NestingOptions
-  class NestedExtraction(val wrapper: Extractor#ArchiveWrapper)(val callback: Archive[?] => Chunk[ExtractedItem]) extends NestingOptions
+  /** Visits nested archives and extracts entries from those nested archives
+    * using `extractEntriesTask`. */
+  class NestedArchivesExtractionTask(
+    predicate: Extractor.Predicate,
+    destination: os.Path,
+    logger: Logger,
+    wrapper: Extractor#ArchiveWrapper,
+    extractEntriesTask: ExtractionTask,
+  ) extends ExtractionTask(predicate, destination, logger) {
+    override val overwrite = false
+    override val flatten = true
+
+    private def extractEntriesFromNested(wrappedNestedArchive: Archive[?]): Chunk[ExtractedItem] = {
+      logger.debug(s"Extracting nested archive")
+      val extractedNestedFiles = extractEntriesTask.run(wrappedNestedArchive)
+      logger.debug(s"Finished extracting nested archive")
+      extractedNestedFiles
+    }
+
+    override protected def handleVisitedEntry[A](entry: PlannedEntry[A]): Archive.EntryAccess[Chunk[ExtractedItem]] = {
+      Archive.EntryAccess.WithByteChannel(
+        use = { channel =>
+          // currently validator is not called on channel (instead, WrappedZip should check CRC)
+          logger.debug(s"Reading nested archive file directly from byte channel without extracting entire archive: ${entry.archiveSubpath}")
+          extractEntriesFromNested(wrapper(channel, filename = entry.archiveSubpath.last))
+        },
+        fallback = Archive.EntryAccess.ExtractFile(entry.target, overwrite = overwrite, onComplete = { target =>
+          entry.validator.validate(target)  // extracted nested archive file here does not need to be included in final result
+          extractEntriesFromNested(wrapper(target.toIO, fallbackFilename = None))
+        }),
+      )
+    }
+  }
+
+  private[Extractor] class PlannedEntry[A](val entry: A, val archiveSubpath: os.SubPath, val target: os.Path, val validator: Validator)
 
   class TargetPathResolver(entries: Seq[os.SubPath], flatten: Boolean) {
     private val mapper: os.SubPath => os.SubPath =
-      if (flatten) {
+      if (entries.isEmpty) {
+        (subpath) => throw new AssertionError(s"cannot resolve target path from empty list of subpaths: $subpath")
+      } else if (flatten) {
         (subpath) => subpath.subRelativeTo(subpath / os.up)  // keep just filename
       } else {
         // determine the prefix common to all files, so we can strip it for a semi-flattened folder structure
@@ -404,31 +428,21 @@ class Extractor(logger: Logger, stagingRoot: os.Path) {
   ): (Chunk[ExtractedItem], Set[Pattern]) = try {
     val (usedPatternsBuilder, predicate, nestedArchivePredicate) = recipe.makeAcceptancePredicates(validate = validate)  // tracks used patterns to warn about unused patterns
     val wrapper = ArchiveWrapper(hints)
-    val extractedFiles =
-      scala.util.Using.resource(wrapper(archiveFile, fallbackFilename)) { archive =>
-        logger.debug(s"Archive type: ${archive.getClass.getSimpleName}")
-        (ExtractionTask(
-          archive, predicate, destination, overwrite = true, flatten = false, logger, NoNestedExtraction,
-        ).run()
-        ++ (jarExtractionOpt match {
-          case Some(jarExtraction) if archive.canHaveNested =>
-            logger.debug(s"Searching for nested archives:")
-            ExtractionTask(
-              archive, nestedArchivePredicate, destination = jarExtraction.jarsDir,
-              overwrite = false, flatten = true, logger,
-              nestingOpts = NestedExtraction(wrapper) { wrappedNestedArchive =>
-                logger.debug(s"Extracting nested archive")
-                val extractedNestedFiles = ExtractionTask(
-                  wrappedNestedArchive, predicate, destination, overwrite = true, flatten = false, logger, NoNestedExtraction,
-                ).run()
-                logger.debug(s"Finished extracting nested archive")
-                extractedNestedFiles
-              },
-            ).run()
-          case _ /*NoNestedExtraction*/ => Chunk.empty
-        }))
+    scala.util.Using.resource(wrapper(archiveFile, fallbackFilename)) { archive =>
+      logger.debug(s"Archive type: ${archive.getClass.getSimpleName}")
+      val extractEntriesTask = ExtractionTask(predicate, destination, logger)
+      val extracted = extractEntriesTask.run(archive)
+      val nested = jarExtractionOpt match {
+        case Some(jarExtraction) if archive.canHaveNested =>
+          logger.debug(s"Searching for nested archives:")
+          NestedArchivesExtractionTask(
+            nestedArchivePredicate, destination = jarExtraction.jarsDir,
+            logger, wrapper, extractEntriesTask,
+          ).run(archive)
+        case _ /*no nested extraction*/ => Chunk.empty
       }
-    (extractedFiles, usedPatternsBuilder.result())
+      (extracted ++ nested, usedPatternsBuilder.result())
+    }
   } catch {
     case e: ExtractionFailed => throw e
     case e: (NotADbpfFile | ChecksumError) => throw new ExtractionFailed(s"""Failed to extract "$archiveFile".""", e.getMessage)

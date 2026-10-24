@@ -5,7 +5,7 @@ import org.scalatest.wordspec.AnyWordSpec
 import net.sf.sevenzipjbinding as SZ
 import java.nio.channels.SeekableByteChannel
 
-import Extractor.{NoNestedExtraction, NestedExtraction, ExtractedItem, ExtractionTask}
+import Extractor.{ExtractedItem, ExtractionTask, NestedArchivesExtractionTask}
 import Archive.{WrappedFolder, Wrapped7z, native, WrappedZip, WrappedNonarchive}
 import JsonData as JD
 
@@ -96,9 +96,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
   }
 
   def extractByPredicate(wrappedArchive: Archive[?], destination: os.Path, predicate: Extractor.Predicate): zio.Chunk[ExtractedItem] =
-    ExtractionTask(
-      wrappedArchive, predicate, destination, overwrite = true, flatten = false, CliLogger(), NoNestedExtraction,
-    ).run()
+    ExtractionTask(predicate, destination, CliLogger()).run(wrappedArchive)
 
   "Extraction" should {
     "support mixed levels of subfolders (Clickteam/folder)" in withSampleFiles { (in, out, files) =>
@@ -266,12 +264,10 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         }
       }
       val extracted: zio.Chunk[os.Path] =
-        ExtractionTask(
-          archive, predicate, destination = out, overwrite = false, flatten = true, logger,
-          nestingOpts = NestedExtraction(wrapper)(ExtractionTask(_,
-            predicate, destination = out, overwrite = true, flatten = false, logger, NoNestedExtraction,
-          ).run()),
-        ).run().map(_.path)
+        NestedArchivesExtractionTask(
+          predicate, destination = out, logger, wrapper,
+          ExtractionTask(predicate, destination = out, logger),
+        ).run(archive).map(_.path)
       val expected = Seq("zip", "7z", "exe").map(fmt => out / s"hello-inside-stored-$fmt.dat").sorted
       extracted.sorted.shouldBe(expected)
       os.list(out).sorted.shouldBe(expected)
