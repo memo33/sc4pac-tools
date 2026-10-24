@@ -5,7 +5,7 @@ import org.scalatest.wordspec.AnyWordSpec
 import net.sf.sevenzipjbinding as SZ
 import java.nio.channels.SeekableByteChannel
 
-import Extractor.{ExtractedItem, ExtractionTask, NestedArchivesExtractionTask}
+import Extractor.{ExtractedItem, ExtractionTask, NestingPolicy}
 import Archive.{WrappedFolder, Wrapped7z, native, WrappedZip, WrappedNonarchive}
 import JsonData as JD
 
@@ -96,7 +96,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
   }
 
   def extractByPredicate(wrappedArchive: Archive[?], destination: os.Path, predicate: Extractor.Predicate): zio.Chunk[ExtractedItem] =
-    ExtractionTask(predicate, destination, CliLogger()).run(wrappedArchive)
+    ExtractionTask(predicate, destination, CliLogger(), nesting = None).run(wrappedArchive)
 
   "Extraction" should {
     "support mixed levels of subfolders (Clickteam/folder)" in withSampleFiles { (in, out, files) =>
@@ -247,10 +247,12 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       val archive = Archive.WrappedZip(archiveFile.toIO, isJar = false)
       val out = tmpDir / "out"
       val predicate: Extractor.Predicate = (subpath) => Option.when(
+        subpath.last.endsWith(".dat")
+      )(Extractor.NoopValidator)
+      val predicate2: Extractor.Predicate = (subpath) => Option.when(
         subpath.last.endsWith(".zip") ||
         subpath.last.endsWith(".7z") ||
-        subpath.last.endsWith(".exe") ||
-        subpath.last.endsWith(".dat")
+        subpath.last.endsWith(".exe")
       )(Extractor.NoopValidator)
       val logger = CliLogger()
       val extractor = Extractor(logger, stagingRoot = out)
@@ -264,9 +266,12 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         }
       }
       val extracted: zio.Chunk[os.Path] =
-        NestedArchivesExtractionTask(
-          predicate, destination = out, logger, wrapper,
-          ExtractionTask(predicate, destination = out, logger),
+        ExtractionTask(
+          predicate, destination = out, logger, nesting = Some(NestingPolicy(  // files from outer archive
+            predicate2, destination = out, wrapper, ExtractionTask(  // nested archives
+              predicate, destination = out, logger, nesting = None,  // files from nested archives
+            ),
+          )),
         ).run(archive).map(_.path)
       val expected = Seq("zip", "7z", "exe").map(fmt => out / s"hello-inside-stored-$fmt.dat").sorted
       extracted.sorted.shouldBe(expected)
