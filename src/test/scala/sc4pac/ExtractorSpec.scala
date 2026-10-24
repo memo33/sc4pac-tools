@@ -5,7 +5,7 @@ import org.scalatest.wordspec.AnyWordSpec
 import net.sf.sevenzipjbinding as SZ
 import java.nio.channels.SeekableByteChannel
 
-import Extractor.{ExtractedItem, ExtractionTask, NestingPolicy}
+import Extractor.{ExtractedItem, ExtractionTask, NestingPolicy, ExtractionContext}
 import Archive.{WrappedFolder, Wrapped7z, native, WrappedZip, WrappedNonarchive}
 import JsonData as JD
 
@@ -183,7 +183,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         os.makeDir.all(jarsDir)
 
         val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
-        Extractor(CliLogger(), stagingRoot = out)
+        Extractor(CliLogger(), stagingRoot = out, ExtractionContext())
           .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, Some(Extractor.JarExtraction(jarsDir)), hints = None, validate = true)
 
         os.exists(out).shouldBe(true)
@@ -205,7 +205,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       os.makeDir.all(jarsDir)
 
       val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
-      Extractor(CliLogger(), stagingRoot = out)
+      Extractor(CliLogger(), stagingRoot = out, ExtractionContext())
         .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, Some(Extractor.JarExtraction(jarsDir)), hints = None, validate = true)
 
       os.exists(out).shouldBe(false)
@@ -255,7 +255,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         subpath.last.endsWith(".exe")
       )(Extractor.NoopValidator)
       val logger = CliLogger()
-      val extractor = Extractor(logger, stagingRoot = out)
+      val extractor = Extractor(logger, stagingRoot = out, ExtractionContext())
       val wrapped = Seq.newBuilder[String]
       val wrapper = new extractor.ArchiveWrapper(hints = None) {
         override def apply(file: java.io.File, fallbackFilename: Option[String]): Archive[?] =

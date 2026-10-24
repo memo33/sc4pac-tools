@@ -154,7 +154,8 @@ object Archive {
   private lazy val CP437 = java.nio.charset.Charset.forName("CP437")
 
   object WrappedZip {
-    def apply(input: java.io.File | SeekableByteChannel, isJar: Boolean): WrappedZip = {
+    type CrcCheck = (SeekableByteChannel, ZipArchiveEntry) => Unit
+    def apply(input: java.io.File | SeekableByteChannel, isJar: Boolean, checkCrc: => CrcCheck = null): WrappedZip = {
       // See https://commons.apache.org/proper/commons-compress/zip.html#Encoding
       // and https://github.com/memo33/sc4pac-tools/issues/51
       // - Jar files always use UTF-8.
@@ -168,7 +169,7 @@ object Archive {
           case file: java.io.File => ZipFile.builder().setFile(file)
           case channel: SeekableByteChannel => ZipFile.builder().setSeekableByteChannel(channel)
         }).setCharset(charset).get()
-      new WrappedZip(archive, underlying = input)
+      new WrappedZip(archive, underlying = input, checkCrc)
     }
     def computeChannelCrc(channel: SeekableByteChannel): Long = {
       val origPos = channel.position()
@@ -187,7 +188,7 @@ object Archive {
       }
     }
   }
-  class WrappedZip(archive: ZipFile, underlying: java.io.File | SeekableByteChannel) extends Archive[ZipArchiveEntry] {
+  class WrappedZip(archive: ZipFile, underlying: java.io.File | SeekableByteChannel, checkCrc: => WrappedZip.CrcCheck) extends Archive[ZipArchiveEntry] {
     export archive.close
     import scala.jdk.CollectionConverters.*
     def iterateEntries = archive.getEntries.asScala
@@ -208,19 +209,9 @@ object Archive {
           case channel: FileSliceChannel => Some(channel.newFromOffset(dataOffset, entry.getSize()))
           case _: SeekableByteChannel => None  // there is no way to duplicate a generic channel
         }).map { channel =>
-          // Since we read the uncompressed entry data directly, we manually check the CRC.
-          // TODO Checking the CRC multiple times on the same file is too slow. Find a way to do it only once per Update for each asset.
-          /*
-          val crcExpected = entry.getCrc()
-          if (crcExpected != -1) {
-            val crcActual = WrappedZip.computeChannelCrc(channel)
-            if (crcActual != crcExpected) {
-              throw new java.util.zip.ZipException(f"CRC32 checksum does not match for zip entry: ${entry.getName}, CRC32: $crcActual%08X, expected: $crcExpected%08X, size: ${entry.getSize()}")
-            } else {
-              // System.err.println(f"CRC32 $crcActual%08X verified: ${entry.getName}")
-            }
+          if (checkCrc != null) {
+            checkCrc(channel, entry)  // Since we read the uncompressed entry data directly, we manually check the CRC.
           }
-          */
           channel
         }
       } else None

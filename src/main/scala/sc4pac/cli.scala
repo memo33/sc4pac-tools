@@ -647,8 +647,9 @@ object Commands {
             stagingDirs <- ZIO.serviceWithZIO[Staging](_.makeStagingDirs(destination))
             assetData = JD.AssetReference(assetId = "dummy-asset", include = options.include, exclude = options.exclude)
             (recipe, regexWarnings) = Extractor.InstallRecipe.fromAssetReference(assetData, variant = Map.empty)  // variant is not needed, as there aren't any conditionals in our dummy asset
+            extractionContext = Extractor.ExtractionContext()
             (_, usedPatterns) <- ZIO.attemptBlocking {
-              Extractor(logger, stagingDirs.root).extract(
+              Extractor(logger, stagingDirs.root, extractionContext).extract(
                 archiveFile = archive,
                 fallbackFilename = None,
                 destination = destination,

@@ -8,6 +8,7 @@ import sc4pac.{JsonData => JD}
 import sc4pac.Sc4pac.UpdatePlan
 import sc4pac.error.Sc4pacPublishIncomplete
 import sc4pac.Fetcher.Blob
+import sc4pac.Extractor.{ExtractionContext, ExtractedItem}
 
 class Staging(logger: Logger, fileSys: service.FileSystem) {
 
@@ -90,8 +91,9 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
     resolution: Resolution,
     pathLimit: Option[Int],
     iniContext: IniContext,
+    extractionContext: ExtractionContext,
   ): Task[StageResult.Item] = {
-    def extract(assetData: JD.AssetReference, pkgFolder: os.SubPath, variant: Variant, debugModule: BareModule): Task[(BareAsset, Chunk[Extractor.ExtractedItem], Seq[JD.Warning])] = {
+    def extract(assetData: JD.AssetReference, pkgFolder: os.SubPath, variant: Variant, debugModule: BareModule): Task[(BareAsset, Chunk[ExtractedItem], Seq[JD.Warning])] = {
       // Given an AssetReference, we look up the corresponding artifact file
       // by ID. This relies on the 1-to-1-correspondence between sc4pacAssets
       // and artifact files.
@@ -108,7 +110,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
           ))
         case Some(art, blob, depAsset) =>
           val (recipe, regexWarnings) = Extractor.InstallRecipe.fromAssetReference(assetData, variant)
-          val extractor = new Extractor(logger, stagingRoot = stagingDirs.root)
+          val extractor = new Extractor(logger, stagingRoot = stagingDirs.root, extractionContext)
 
           def doExtract(fallbackFilename: Option[String]) = try {
             extractor.extract(
@@ -172,7 +174,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
                               files.filter(f => Extractor.DbpfValidator.hasDbpfSignatureSync(f.path)).map((id, _))  // this check must run before `linkDll` as the latter can move the DLL to a different location
                             })
                             .flatMap(ZIO.foreach(_) {
-                              case (id: BareAsset, item: Extractor.ExtractedItem) =>
+                              case (id: BareAsset, item: ExtractedItem) =>
                                 val subpath = item.path.subRelativeTo(stagingDirs.plugins)
                                 val asset = artifactsById(id)._3
                                 for {
@@ -202,7 +204,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
       dlls               <- ZIO.foreach(extractions.flatMap { case (id, files, _) =>
                               files.filter(f => f.validated.exists(_.isDll)).map((id, _))
                             }) {
-                              case (id: BareAsset, item: Extractor.ExtractedItem) =>
+                              case (id: BareAsset, item: ExtractedItem) =>
                                 for {
                                   dll <- linkDll(stagingDirs, item.path)  // this potentially moves the DLL away from its original location
                                 } yield {
@@ -218,7 +220,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
       inis               <- ZIO.foreach(extractions.flatMap { case (_, files, _) =>
                               files.filter(f => f.validated.exists(_.isIni))
                             }) {
-                              case item: Extractor.ExtractedItem =>
+                              case item: ExtractedItem =>
                                 for {
                                   (newIni, strategy, finalName) <- placeIni(stagingDirs, item.path, sha256 = item.validated.get.sha256, iniContext)  // this moves or removes the INI file
                                 } yield StageResult.IniInstalled(newIni, dependency, validatedSha256 = item.validated.get.sha256, finalIniName = finalName, strategy)
@@ -239,10 +241,11 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
   def stageAll(stagingDirs: StagingDirs, deps: Seq[DepModule], fetchedAssets: Seq[(DepAsset, Artifact, Blob)], resolution: Resolution, pathLimit: Option[Int], iniContext: IniContext): Task[StageResult] = {
     val artifactsById = fetchedAssets.map((dep, art, blob) => dep.toBareDep -> (art, blob, dep)).toMap
     val numDeps = deps.length
+    val extractionContext = ExtractionContext()
     for {
       _           <- ZIO.attempt(require(artifactsById.size == fetchedAssets.size, s"artifactsById is not 1-to-1: $fetchedAssets"))
       stagedItems <- ZIO.foreach(deps.zipWithIndex) { case (dep, idx) =>   // sequentially stages each package
-                       stageOne(stagingDirs, dep, artifactsById, Sc4pac.Progress(idx+1, numDeps), resolution, pathLimit = pathLimit, iniContext)
+                       stageOne(stagingDirs, dep, artifactsById, Sc4pac.Progress(idx+1, numDeps), resolution, pathLimit = pathLimit, iniContext, extractionContext)
                      }
     } yield StageResult(stagingDirs, stagedItems, luaSandboxInstalled = resolution.metadata.contains(Constants.luaSandboxDll))  // TODO ensure sandbox is not overwritten by other channel, or that dll is present
   }

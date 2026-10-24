@@ -14,7 +14,7 @@ import zio.{Chunk, NonEmptyChunk}
 import sc4pac.JsonData as JD
 import JD.Warning
 import sc4pac.error.{ExtractionFailed, ChecksumError, NotADbpfFile, InvalidArchiveSubpath}
-import Extractor.{JarExtraction, Validated, ExtractedItem, ExtractionTask, ArchiveFormat, NestingPolicy}
+import Extractor.{JarExtraction, ExtractionContext, Validated, ExtractedItem, ExtractionTask, ArchiveFormat, NestingPolicy}
 import Archive.EntryAccess
 
 object Extractor {
@@ -346,9 +346,14 @@ object Extractor {
     def validate(path: os.Path): ExtractedItem = ExtractedItem(path, validated = None)
   }
 
+  class ExtractionContext {
+    import scala.jdk.CollectionConverters.*
+    val crcCache = (new java.util.concurrent.ConcurrentHashMap[(outerArchive: String, innerArchive: String), Long]()).asScala
+    // TODO move other contextual info here such as jarsDir and maybe hints
+  }
 }
 
-class Extractor(logger: Logger, stagingRoot: os.Path) {
+class Extractor(logger: Logger, stagingRoot: os.Path, context: ExtractionContext) {
 
   /** Creates an Archive instance from a file or byte channel, given some
     * additional hints like Clickteam version or archive filenames.
@@ -367,7 +372,33 @@ class Extractor(logger: Logger, stagingRoot: os.Path) {
             input match { case file: java.io.File => os.Path(file.getAbsolutePath()); case channel: SeekableByteChannel => channel },
             filename,
           )
-        case Zip | Jar => Archive.WrappedZip(input, isJar = format == Jar)
+        case Zip | Jar =>
+          Archive.WrappedZip(
+            input,
+            isJar = format == Jar,
+            checkCrc = (channel, entry) => {
+              val crcExpected = entry.getCrc()
+              val entryName = entry.getName
+              if (crcExpected != -1L) {
+                val cacheKey = input match {
+                  case file: java.io.File => (file.getAbsolutePath(), entryName)
+                  case _: SeekableByteChannel => (filename, entryName)  // TODO this is not accurate, but double nesting is currently not really supported and chance of conflict is low
+                }
+                context.crcCache.get(cacheKey) match {
+                  case Some(crcCached) if crcCached == crcExpected =>  // no issue
+                    logger.debug(f"CRC32 $crcCached%08X (cached) verified: ${entryName}")
+                  case _ =>  // not cached or mismatch
+                    val crcActual = Archive.WrappedZip.computeChannelCrc(channel)
+                    if (crcActual != crcExpected) {
+                      throw new java.util.zip.ZipException(f"CRC32 checksum does not match for zip entry: ${entryName}, CRC32: $crcActual%08X, expected: $crcExpected%08X, size: ${entry.getSize()}")
+                    } else {
+                      logger.debug(f"CRC32 $crcActual%08X verified: ${entryName}")
+                      context.crcCache(cacheKey) = crcActual
+                    }
+                }
+              }
+            },
+          )
         case SevenZip => Archive.Wrapped7z(input)
         case ClickteamExe =>
           val file = input match {
