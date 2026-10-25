@@ -14,7 +14,7 @@ import zio.{Chunk, NonEmptyChunk}
 import sc4pac.JsonData as JD
 import JD.Warning
 import sc4pac.error.{ExtractionFailed, ChecksumError, NotADbpfFile, InvalidArchiveSubpath}
-import Extractor.{JarExtraction, ExtractionContext, Validated, ExtractedItem, ExtractionTask, ArchiveFormat, NestingPolicy}
+import Extractor.{JarExtraction, ExtractionContext, Validated, ExtractedItem, ExtractionTask, ArchiveFormat, NestingPolicy, DeepPath}
 import Archive.EntryAccess
 
 object Extractor {
@@ -167,9 +167,9 @@ object Extractor {
     logger: Logger,
     nesting: Option[NestingPolicy],
   ) {
-    def run[A](archive: Archive[A]): Chunk[ExtractedItem] = {
+    def run[A](archive: Archive[A], deepPath: DeepPath): Chunk[ExtractedItem] = {
       logger.debug(s"Archive type: ${archive.getClass.getSimpleName}")
-      extractSelected(archive, selectEntries(archive))
+      extractSelected(archive, deepPath, selectEntries(archive))
     }
 
     def selectEntries[A](archive: Archive[A]): Chunk[PlannedEntry[A]] = {
@@ -210,7 +210,7 @@ object Extractor {
         .to(Chunk)
     }
 
-    def extractSelected[A](archive: Archive[A], entries: Chunk[PlannedEntry[A]]): Chunk[ExtractedItem] = {
+    def extractSelected[A](archive: Archive[A], deepPath: DeepPath, entries: Chunk[PlannedEntry[A]]): Chunk[ExtractedItem] = {
       if (entries.isEmpty) {
         Chunk.empty  // nothing to extract
       } else {
@@ -233,14 +233,16 @@ object Extractor {
                 use = { channel =>
                   // currently validator is not called on channel (instead, WrappedZip should check CRC)
                   logger.debug(s"Reading nested archive file directly from byte channel without extracting entire archive: ${entry.archiveSubpath}")
-                  extractEntriesFromNested(nesting.wrapper(channel, filename = entry.archiveSubpath.last))
+                  val entryDeepPath = deepPath +> entry.archiveSubpath
+                  extractEntriesFromNested(nesting.wrapper(channel, entryDeepPath, filename = entry.archiveSubpath.last), entryDeepPath)
                 },
                 fallback = Archive.EntryAccess.ExtractFile(
                   target,
                   overwrite = false,  // avoids extracting the same nested archive multiple times during the same Update
                   onComplete = { target =>
                     entry.validator.validate(target)  // extracted nested archive file here does not need to be included in final result
-                    extractEntriesFromNested(nesting.wrapper(target.toIO, fallbackFilename = None))
+                    val entryDeepPath = deepPath +> entry.archiveSubpath
+                    extractEntriesFromNested(nesting.wrapper(target.toIO, entryDeepPath, fallbackFilename = None), entryDeepPath)
                   },
                 ),
               )
@@ -249,9 +251,9 @@ object Extractor {
       }
     }
 
-    private def extractEntriesFromNested(wrappedNestedArchive: Archive[?]): Chunk[ExtractedItem] = {
+    private def extractEntriesFromNested(wrappedNestedArchive: Archive[?], deepPath: DeepPath): Chunk[ExtractedItem] = {
       logger.debug(s"Extracting nested archive")
-      val extractedNestedFiles = nesting.get.extractEntriesTask.run(wrappedNestedArchive)
+      val extractedNestedFiles = nesting.get.extractEntriesTask.run(wrappedNestedArchive, deepPath)
       logger.debug(s"Finished extracting nested archive")
       extractedNestedFiles
     }
@@ -346,9 +348,26 @@ object Extractor {
     def validate(path: os.Path): ExtractedItem = ExtractedItem(path, validated = None)
   }
 
+  /** A path pointing into an archive, possibly nested.
+    * The first path is the absolute path to the archive, the next is the file path inside the archive, etc.
+    */
+  object DeepPath {
+    opaque type DeepPath = List[String]
+    def apply(path: String): DeepPath = path :: Nil
+    def apply(path: os.Path): DeepPath = apply(path.toString)
+    def apply(file: java.io.File): DeepPath = apply(file.getAbsolutePath)
+    extension (dp: DeepPath) {
+      def +>(path: String): DeepPath = path :: dp
+      def +>(path: os.SubPath): DeepPath = dp +> path.toString
+      def displayString: String = dp.reverseIterator.mkString(":")
+      def deepestSubPath: String = dp.head
+    }
+  }
+  export DeepPath.DeepPath
+
   class ExtractionContext {
     import scala.jdk.CollectionConverters.*
-    val crcCache = (new java.util.concurrent.ConcurrentHashMap[(outerArchive: String, innerArchive: String), Long]()).asScala
+    val crcCache = (new java.util.concurrent.ConcurrentHashMap[DeepPath, Long]()).asScala
     // TODO move other contextual info here such as jarsDir and maybe hints
   }
 }
@@ -359,18 +378,20 @@ class Extractor(logger: Logger, stagingRoot: os.Path, context: ExtractionContext
     * additional hints like Clickteam version or archive filenames.
     */
   class ArchiveWrapper(hints: Option[JD.ArchiveType]) {
-    def apply(file: java.io.File, fallbackFilename: Option[String]): Archive[?] =
-      fromFormat(categorize(file.getName, fallbackFilename), file, fallbackFilename.getOrElse(file.getName))
-    def apply(channel: SeekableByteChannel, filename: String): Archive[?] =
-      fromFormat(categorize(filename, fallbackFilename = None), channel, filename)
+    def apply(file: java.io.File, deepPath: DeepPath, fallbackFilename: Option[String]): Archive[?] = {
+      fromFormat(categorize(file.getName, fallbackFilename), file, fallbackFilename.getOrElse(file.getName), deepPath)
+    }
+    def apply(channel: SeekableByteChannel, deepPath: DeepPath, filename: String): Archive[?] = {
+      fromFormat(categorize(filename, fallbackFilename = None), channel, filename, deepPath)
+    }
 
-    private def fromFormat(format: ArchiveFormat, input: java.io.File | SeekableByteChannel, filename: String): Archive[?] = {
+    private def fromFormat(format: ArchiveFormat, input: java.io.File | SeekableByteChannel, overrideFilename: String, deepPath: DeepPath): Archive[?] = {
       import ArchiveFormat.*
       format match {
         case Nonarchive =>
           Archive.WrappedNonarchive(
             input match { case file: java.io.File => os.Path(file.getAbsolutePath()); case channel: SeekableByteChannel => channel },
-            filename,
+            overrideFilename,
           )
         case Zip | Jar =>
           Archive.WrappedZip(
@@ -380,13 +401,10 @@ class Extractor(logger: Logger, stagingRoot: os.Path, context: ExtractionContext
               val crcExpected = entry.getCrc()
               val entryName = entry.getName
               if (crcExpected != -1L) {
-                val cacheKey = input match {
-                  case file: java.io.File => (file.getAbsolutePath(), entryName)
-                  case _: SeekableByteChannel => (filename, entryName)  // TODO this is not accurate, but double nesting is currently not really supported and chance of conflict is low
-                }
+                val cacheKey = deepPath +> entryName
                 context.crcCache.get(cacheKey) match {
                   case Some(crcCached) if crcCached == crcExpected =>  // no issue
-                    logger.debug(f"CRC32 $crcCached%08X (cached) verified: ${entryName}")
+                    logger.debug(f"CRC32 $crcCached%08X (cached) verified: ${entryName}, cache key: ${cacheKey.displayString}")
                   case _ =>  // not cached or mismatch
                     val crcActual = Archive.WrappedZip.computeChannelCrc(channel)
                     if (crcActual != crcExpected) {
@@ -407,7 +425,7 @@ class Extractor(logger: Logger, stagingRoot: os.Path, context: ExtractionContext
               // We do not know the jarsDir here, so we create a unique temporary
               // folder for the clickteam exe file. (This means we won't benefit from
               // previous extractions of the same file.)
-              val file = os.temp.dir(stagingRoot, prefix = "exe", deleteOnExit = false) / filename  // the parent stagingRoot is already temporary and will be deleted
+              val file = os.temp.dir(stagingRoot, prefix = "exe", deleteOnExit = false) / overrideFilename  // the parent stagingRoot is already temporary and will be deleted
               Archive.writeByteChannelToFile(channel, file, overwrite = true)
               file.toIO
           }
@@ -461,7 +479,8 @@ class Extractor(logger: Logger, stagingRoot: os.Path, context: ExtractionContext
   ): (Chunk[ExtractedItem], Set[Pattern]) = try {
     val (usedPatternsBuilder, predicate, nestedArchivePredicate) = recipe.makeAcceptancePredicates(validate = validate)  // tracks used patterns to warn about unused patterns
     val wrapper = ArchiveWrapper(hints)
-    scala.util.Using.resource(wrapper(archiveFile, fallbackFilename)) { archive =>
+    val archiveDeepPath = DeepPath(archiveFile)
+    scala.util.Using.resource(wrapper(archiveFile, archiveDeepPath, fallbackFilename)) { archive =>
       val extracted =
         ExtractionTask(predicate, destination, logger,
           nesting = jarExtractionOpt match {
@@ -474,7 +493,7 @@ class Extractor(logger: Logger, stagingRoot: os.Path, context: ExtractionContext
               ))
             case _ /*no nested extraction*/ => None
           },
-        ).run(archive)
+        ).run(archive, archiveDeepPath)
       (extracted, usedPatternsBuilder.result())
     }
   } catch {

@@ -5,7 +5,7 @@ import org.scalatest.wordspec.AnyWordSpec
 import net.sf.sevenzipjbinding as SZ
 import java.nio.channels.SeekableByteChannel
 
-import Extractor.{ExtractedItem, ExtractionTask, NestingPolicy, ExtractionContext}
+import Extractor.{ExtractedItem, ExtractionTask, NestingPolicy, ExtractionContext, DeepPath}
 import Archive.{WrappedFolder, Wrapped7z, native, WrappedZip, WrappedNonarchive}
 import JsonData as JD
 
@@ -96,7 +96,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
   }
 
   def extractByPredicate(wrappedArchive: Archive[?], destination: os.Path, predicate: Extractor.Predicate): zio.Chunk[ExtractedItem] =
-    ExtractionTask(predicate, destination, CliLogger(), nesting = None).run(wrappedArchive)
+    ExtractionTask(predicate, destination, CliLogger(), nesting = None).run(wrappedArchive, DeepPath("dummy"))
 
   "Extraction" should {
     "support mixed levels of subfolders (Clickteam/folder)" in withSampleFiles { (in, out, files) =>
@@ -245,6 +245,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         os.write(archiveFile, input, createFolders = true)
       }
       val archive = Archive.WrappedZip(archiveFile.toIO, isJar = false)
+      val archiveDeepPath = DeepPath(archiveFile)
       val out = tmpDir / "out"
       val predicate: Extractor.Predicate = (subpath) => Option.when(
         subpath.last.endsWith(".dat")
@@ -258,11 +259,12 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       val extractor = Extractor(logger, stagingRoot = out, ExtractionContext())
       val wrapped = Seq.newBuilder[String]
       val wrapper = new extractor.ArchiveWrapper(hints = None) {
-        override def apply(file: java.io.File, fallbackFilename: Option[String]): Archive[?] =
+        override def apply(file: java.io.File, deepPath: DeepPath, fallbackFilename: Option[String]): Archive[?] =
           throw new AssertionError("should not create archive from file, but from channel")
-        override def apply(channel: SeekableByteChannel, filename: String): Archive[?] = {
+        override def apply(channel: SeekableByteChannel, deepPath: DeepPath, filename: String): Archive[?] = {
           wrapped += filename
-          super.apply(channel, filename)
+          deepPath.shouldBe(archiveDeepPath +> filename)
+          super.apply(channel, deepPath, filename)
         }
       }
       val extracted: zio.Chunk[os.Path] =
@@ -272,7 +274,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
               predicate, destination = out, logger, nesting = None,  // files from nested archives
             ),
           )),
-        ).run(archive).map(_.path)
+        ).run(archive, archiveDeepPath).map(_.path)
       val expected = Seq("zip", "7z", "exe").map(fmt => out / s"hello-inside-stored-$fmt.dat").sorted
       extracted.sorted.shouldBe(expected)
       os.list(out).sorted.shouldBe(expected)
