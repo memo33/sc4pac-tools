@@ -110,7 +110,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
           ))
         case Some(art, blob, depAsset) =>
           val (recipe, regexWarnings) = Extractor.InstallRecipe.fromAssetReference(assetData, variant)
-          val extractor = new Extractor(logger, stagingRoot = stagingDirs.root, extractionContext)
+          val extractor = new Extractor(logger, extractionContext)
 
           def doExtract(fallbackFilename: Option[String]) = try {
             extractor.extract(
@@ -118,7 +118,6 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
               fallbackFilename,
               stagingDirs.plugins / pkgFolder,
               recipe,
-              Some(Extractor.JarExtraction.fromUrl(art.url, jarsRoot = stagingDirs.nested)),
               hints = depAsset.archiveType,
               validate = true,
             )
@@ -241,7 +240,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
   def stageAll(stagingDirs: StagingDirs, deps: Seq[DepModule], fetchedAssets: Seq[(DepAsset, Artifact, Blob)], resolution: Resolution, pathLimit: Option[Int], iniContext: IniContext): Task[StageResult] = {
     val artifactsById = fetchedAssets.map((dep, art, blob) => dep.toBareDep -> (art, blob, dep)).toMap
     val numDeps = deps.length
-    val extractionContext = ExtractionContext()
+    val extractionContext = ExtractionContext(stagingRoot = stagingDirs.root, stagingDirsNested = stagingDirs.nested)
     for {
       _           <- ZIO.attempt(require(artifactsById.size == fetchedAssets.size, s"artifactsById is not 1-to-1: $fetchedAssets"))
       stagedItems <- ZIO.foreach(deps.zipWithIndex) { case (dep, idx) =>   // sequentially stages each package

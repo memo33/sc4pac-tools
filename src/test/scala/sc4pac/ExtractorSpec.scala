@@ -183,14 +183,14 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         os.makeDir.all(jarsDir)
 
         val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
-        Extractor(CliLogger(), stagingRoot = out, ExtractionContext())
-          .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, Some(Extractor.JarExtraction(jarsDir)), hints = None, validate = true)
+        Extractor(CliLogger(), ExtractionContext(stagingRoot = out, stagingDirsNested = jarsDir))
+          .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, hints = None, validate = true)
 
         os.exists(out).shouldBe(true)
         os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
           .shouldBe(files.map(_.subRelativeTo(in / "common" / "prefix")).sorted)
-        os.walk(jarsDir).filter(os.isFile(_)).map(_.subRelativeTo(jarsDir)).sorted
-          .shouldBe(Seq(os.SubPath(nestedFile.last)))
+        os.walk(jarsDir).filter(os.isFile(_)).map(_.last).sorted
+          .shouldBe(Seq(nestedFile.last))
       }
     }
 
@@ -205,8 +205,8 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       os.makeDir.all(jarsDir)
 
       val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
-      Extractor(CliLogger(), stagingRoot = out, ExtractionContext())
-        .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, Some(Extractor.JarExtraction(jarsDir)), hints = None, validate = true)
+      Extractor(CliLogger(), ExtractionContext(stagingRoot = out, stagingDirsNested = jarsDir))
+        .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, hints = None, validate = true)
 
       os.exists(out).shouldBe(false)
     }
@@ -256,7 +256,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         subpath.last.endsWith(".exe")
       )(Extractor.NoopValidator)
       val logger = CliLogger()
-      val extractor = Extractor(logger, stagingRoot = out, ExtractionContext())
+      val extractor = Extractor(logger, ExtractionContext(stagingRoot = out, stagingDirsNested = out))
       val wrapped = Seq.newBuilder[String]
       val wrapper = new extractor.ArchiveWrapper(hints = None) {
         override def apply(file: java.io.File, deepPath: DeepPath, fallbackFilename: Option[String]): Archive[?] =

@@ -647,14 +647,13 @@ object Commands {
             stagingDirs <- ZIO.serviceWithZIO[Staging](_.makeStagingDirs(destination))
             assetData = JD.AssetReference(assetId = "dummy-asset", include = options.include, exclude = options.exclude)
             (recipe, regexWarnings) = Extractor.InstallRecipe.fromAssetReference(assetData, variant = Map.empty)  // variant is not needed, as there aren't any conditionals in our dummy asset
-            extractionContext = Extractor.ExtractionContext()
+            extractionContext = Extractor.ExtractionContext(stagingRoot = stagingDirs.root, stagingDirsNested = stagingDirs.nested)
             (_, usedPatterns) <- ZIO.attemptBlocking {
-              Extractor(logger, stagingDirs.root, extractionContext).extract(
+              Extractor(logger, extractionContext).extract(
                 archiveFile = archive,
                 fallbackFilename = None,
                 destination = destination,
                 recipe = recipe,
-                jarExtractionOpt = Some(Extractor.JarExtraction(stagingDirs.nested)),
                 hints = Option(options.clickteamVersion).filter(_.nonEmpty).map(v => JD.ArchiveType(format = JD.ArchiveType.clickteamFormat, version = v)),
                 validate = false,  // to allow extracting non-DBPF files such as DLL files
               )

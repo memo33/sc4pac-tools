@@ -14,7 +14,7 @@ import zio.{Chunk, NonEmptyChunk}
 import sc4pac.JsonData as JD
 import JD.Warning
 import sc4pac.error.{ExtractionFailed, ChecksumError, NotADbpfFile, InvalidArchiveSubpath}
-import Extractor.{JarExtraction, ExtractionContext, Validated, ExtractedItem, ExtractionTask, ArchiveFormat, NestingPolicy, DeepPath}
+import Extractor.{ExtractionContext, Validated, ExtractedItem, ExtractionTask, ArchiveFormat, NestingPolicy, DeepPath}
 import Archive.EntryAccess
 
 object Extractor {
@@ -118,7 +118,7 @@ object Extractor {
     }
   }
 
-  private def tryExtractClickteam(file: java.io.File, targetDir: os.Path, logger: Logger, clickteamVersion: String) = {
+  private def tryExtractClickteam(file: java.io.File, targetDir: os.Path, logger: Logger, clickteamVersion: String): Archive[?] = {
     val args = Seq(file.getPath, targetDir.toString)
     logger.debug(s"""Attempting to extract v$clickteamVersion Clickteam exe installer "${args(0)}" to "${args(1)}"""")
     if (clickteamVersion.toIntOption.isDefined) {  // we validate the version to guard against malicous code injection
@@ -284,22 +284,6 @@ object Extractor {
     os.SubPath(p.segments0.take(i).toIndexedSeq)
   }
 
-  /** This class contains information on how to extract a jar contained in a zip file.
-    * The jarsDir is a temp directory unique to the containing zip file url.
-    */
-  case class JarExtraction(jarsDir: os.Path)
-  object JarExtraction {
-    def fromUrl[F[_]](archiveUrl: java.net.URI, jarsRoot: os.Path): JarExtraction = {
-      // we hash the the URL to find a deterministic and short storage path
-      val hash = JD.Checksum.bytesToString(
-        java.security.MessageDigest.getInstance("SHA-1")
-          .digest(archiveUrl.toString.getBytes("UTF-8"))
-          .take(4).to(collection.immutable.ArraySeq)  // 4 bytes = 8 hex characters
-      )
-      JarExtraction(jarsRoot / hash)
-    }
-  }
-
   /** A certificate to keep track of files whose checksums have been validated. */
   class Validated private[Extractor] (val sha256: collection.immutable.ArraySeq[Byte], val isDll: Boolean, val isIni: Boolean)
   class ExtractedItem private[Extractor] (val path: os.Path, val validated: Option[Validated])
@@ -361,18 +345,28 @@ object Extractor {
       def +>(path: os.SubPath): DeepPath = dp +> path.toString
       def displayString: String = dp.reverseIterator.mkString(":")
       def deepestSubPath: String = dp.head
+      def parent: DeepPath = { val tl = dp.tail; require(tl.nonEmpty, "parent of top-level DeepPath is not defined"); tl }
     }
   }
   export DeepPath.DeepPath
 
-  class ExtractionContext {
+  class ExtractionContext(val stagingRoot: os.Path, stagingDirsNested: os.Path) {
     import scala.jdk.CollectionConverters.*
     val crcCache = (new java.util.concurrent.ConcurrentHashMap[DeepPath, Long]()).asScala
-    // TODO move other contextual info here such as jarsDir and maybe hints
+    private val stableIdCache = new java.util.concurrent.ConcurrentHashMap[DeepPath, Int]()
+    private val stableIdCount = java.util.concurrent.atomic.AtomicInteger(0)
+    /** an ephemeral short ID, e.g. for use as a temporary storage path for the duration of this context */
+    private def getStableId(deepPath: DeepPath): Int = {
+      // unlike Scala's concurrent Map, Java's ConcurrentHashMap this invokes the mapping function at most once
+      stableIdCache.computeIfAbsent(deepPath, _ => stableIdCount.incrementAndGet())
+    }
+    def getStableTempExtractionDir(deepPath: DeepPath): os.Path =
+      stagingDirsNested / getStableId(deepPath).toString
+    // TODO move other contextual info here such as stagingRoot, stagingDirsNested and maybe hints
   }
 }
 
-class Extractor(logger: Logger, stagingRoot: os.Path, context: ExtractionContext) {
+class Extractor(logger: Logger, context: ExtractionContext) {
 
   /** Creates an Archive instance from a file or byte channel, given some
     * additional hints like Clickteam version or archive filenames.
@@ -422,14 +416,18 @@ class Extractor(logger: Logger, stagingRoot: os.Path, context: ExtractionContext
           val file = input match {
             case file: java.io.File => file
             case channel: SeekableByteChannel =>
-              // We do not know the jarsDir here, so we create a unique temporary
-              // folder for the clickteam exe file. (This means we won't benefit from
-              // previous extractions of the same file.)
-              val file = os.temp.dir(stagingRoot, prefix = "exe", deleteOnExit = false) / overrideFilename  // the parent stagingRoot is already temporary and will be deleted
-              Archive.writeByteChannelToFile(channel, file, overwrite = true)
+              // Normally `stagingDirsNested/deepPath.getStableId` would represent files
+              // extracted from that archive, not the archive itself, so use parent's stable ID.
+              val file = context.getStableTempExtractionDir(deepPath.parent) / overrideFilename
+              Archive.writeByteChannelToFile(channel, file, overwrite = false)
               file.toIO
           }
-          val tempExtractionDir = os.temp.dir(stagingRoot, prefix = "exe", deleteOnExit = false)  // the parent stagingRoot is already temporary and will be deleted
+          // Since clickteam extraction depends on hints, we do not reuse
+          // previously extracted exe files, but instead create a randomized
+          // extraction folder.
+          // (TODO We could use `stagingDirsNested/deepPath.getStableId` but would have
+          // to handle the case when files have already been extracted before.)
+          val tempExtractionDir = os.temp.dir(context.stagingRoot, prefix = "exe", deleteOnExit = false)  // the parent stagingRoot is already temporary and will be deleted
           Extractor.tryExtractClickteam(file, tempExtractionDir, logger, clickteamVersion = hints.map(_.version).getOrElse(""))
         case RarOrNsisExe =>
           // If a platform does not support native 7z, this throws a RuntimeException
@@ -473,7 +471,6 @@ class Extractor(logger: Logger, stagingRoot: os.Path, context: ExtractionContext
     fallbackFilename: Option[String],
     destination: os.Path,
     recipe: Extractor.InstallRecipe,
-    jarExtractionOpt: Option[JarExtraction],
     hints: Option[JD.ArchiveType],
     validate: Boolean,
   ): (Chunk[ExtractedItem], Set[Pattern]) = try {
@@ -483,16 +480,14 @@ class Extractor(logger: Logger, stagingRoot: os.Path, context: ExtractionContext
     scala.util.Using.resource(wrapper(archiveFile, archiveDeepPath, fallbackFilename)) { archive =>
       val extracted =
         ExtractionTask(predicate, destination, logger,
-          nesting = jarExtractionOpt match {
-            case Some(jarExtraction) if archive.canHaveNested =>
-              Some(NestingPolicy(
-                predicate = nestedArchivePredicate,
-                destination = jarExtraction.jarsDir,
-                wrapper,
-                extractEntriesTask = ExtractionTask(predicate, destination, logger, nesting = None),
-              ))
-            case _ /*no nested extraction*/ => None
-          },
+          nesting = Option.when(archive.canHaveNested)(
+            NestingPolicy(
+              predicate = nestedArchivePredicate,
+              destination = context.getStableTempExtractionDir(archiveDeepPath),
+              wrapper,
+              extractEntriesTask = ExtractionTask(predicate, destination, logger, nesting = None),
+            )
+          ),
         ).run(archive, archiveDeepPath)
       (extracted, usedPatternsBuilder.result())
     }
