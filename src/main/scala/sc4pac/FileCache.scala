@@ -67,7 +67,7 @@ class FileCache private (
     }
   }
 
-  private def parseCheckFileOf(destFile: java.io.File, logger: Logger): IO[IOException, Option[JD.CheckFile]] =
+  def parseCheckFileOf(destFile: java.io.File, logger: Logger): IO[IOException, Option[JD.CheckFile]] =
     ZIO.attemptBlockingIO {
         val checkedFile = FileCache.ttlFile(destFile)
         if (!checkedFile.exists() || checkedFile.length() == 0)   // zero-length is possible for historic reasons
@@ -181,21 +181,6 @@ class FileCache private (
                   expected = JD.Checksum.bytesToString(sha256Expected), file = file.toString, sumFile = FileCache.ttlFile(file).toString))
             }
       }
-  }
-
-  def getFallbackFilename(file: java.io.File, logger: Logger): IO[IOException, Option[String]] = ZIO.attemptBlockingIO {
-    val checkedFile = FileCache.ttlFile(file)
-    if (!checkedFile.exists() || checkedFile.length() == 0)
-      None
-    else {
-      JsonIo.readBlocking[JD.CheckFile](os.Path(checkedFile.getAbsolutePath())) match {
-        case Left(err) =>
-          logger.debug(s"Failed to read filename fallback: $err")
-          None
-        case Right(data) =>
-          data.filename
-      }
-    }
   }
 
 }

@@ -29,6 +29,7 @@ object Fetcher {
   class Blob(
     val path: os.Path,
     val fallbackFilename: IO[java.io.IOException, Option[String]],
+    val source: IO[java.io.IOException, Option[String]],
   )
 
   /** Limits parallel downloads to 2 (ST rejects too many connections). */
@@ -58,8 +59,12 @@ object Fetcher {
       for {
         cache                <- getCache.map(c => if (ttl.isDefined) c.withTtl(ttl) else c)
         file                 <- cache.fetchFile(artifact, credentials, logger)
-        fallbackFilenameLazy <- cache.getFallbackFilename(file, logger).memoize
-      } yield Blob(os.Path(file), fallbackFilenameLazy)  // file should already be absolute
+        checkFileLazy        <- cache.parseCheckFileOf(file, logger).memoize
+      } yield Blob(
+        os.Path(file),  // file should already be absolute
+        fallbackFilename = checkFileLazy.map(_.flatMap(_.filename)),
+        source = checkFileLazy.map(_.map(_.source).filter(_.nonEmpty)),
+      )
 
     private def blobToText(blob: Blob): IO[java.io.IOException, String] =
       zio.ZIO.attemptBlockingIO {
