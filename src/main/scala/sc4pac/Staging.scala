@@ -112,7 +112,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
           val (recipe, regexWarnings) = Extractor.InstallRecipe.fromAssetReference(assetData, variant)
           val extractor = new Extractor(logger, extractionContext)
 
-          def doExtract(fallbackFilename: Option[String]) = try {
+          def doExtract(fallbackFilename: Option[String], debugSource: Option[String]) = try {
             extractor.extract(
               blob.path.toIO,
               fallbackFilename,
@@ -132,18 +132,21 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
               s"- Variant: ${JD.VariantData.variantString(variant)}",
             ) ++ Seq(
               s"- Downloaded and cached file: ${blob.path}",
+            ) ++ Option.when(debugSource.nonEmpty)(
+              s"- Source: ${debugSource.get}",
             )).mkString(f"%n"))
           }
 
           for {
             fallbackFilename <- blob.fallbackFilename
+            debugSource      <- blob.source
             blobSize         <- ZIO.attemptBlockingIO(os.size(blob.path))
             (files, patterns)<- if (blobSize >= Constants.largeArchiveSizeInterruptible) {
                                   logger.debug(s"(Interruptible extraction of ${assetData.assetId})")
                                   // comes at a performance cost, so we only make extraction interruptible for large files
-                                  ZIO.attemptBlockingInterrupt(doExtract(fallbackFilename))
+                                  ZIO.attemptBlockingInterrupt(doExtract(fallbackFilename, debugSource = debugSource))
                                 } else {
-                                  ZIO.attemptBlocking(doExtract(fallbackFilename))
+                                  ZIO.attemptBlocking(doExtract(fallbackFilename, debugSource = debugSource))
                                 }
           } yield {
             val pathLimitWarningOpt =
