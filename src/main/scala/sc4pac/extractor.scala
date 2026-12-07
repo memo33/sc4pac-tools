@@ -103,9 +103,9 @@ object Extractor {
           case Some(selectedValue) => selectedValue == value
           case None => throw new AssertionError(s"During extraction, conditional variants should have already been fully selected: $key")
         })
-      val include = (data.include ++ matchingConditions.flatMap(_.include)).flatMap(toRegex)
-      val exclude = (data.exclude ++ matchingConditions.flatMap(_.exclude)).flatMap(toRegex)
-      val includeWithChecksum = (data.withChecksum ++ matchingConditions.flatMap(_.withChecksum)).flatMap(item => toRegex(item.include).map(_ -> item))
+      val include = (data.include ++ matchingConditions.flatMap(_.include)).distinct.flatMap(toRegex)
+      val exclude = (data.exclude ++ matchingConditions.flatMap(_.exclude)).distinct.flatMap(toRegex)
+      val includeWithChecksum = (data.withChecksum ++ matchingConditions.flatMap(_.withChecksum)).distinct.flatMap(item => toRegex(item.include).map(_ -> item))
       (InstallRecipe(
         include = if (include.isEmpty) Seq(Constants.defaultIncludePattern) else include,
         exclude = if (exclude.isEmpty) Seq(Constants.defaultExcludePattern) else exclude,
