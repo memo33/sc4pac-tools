@@ -95,7 +95,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
     predicate
   }
 
-  def extractByPredicate(wrappedArchive: Archive[?], destination: os.Path, predicate: Extractor.Predicate): zio.Chunk[ExtractedItem] =
+  def extractByPredicate(wrappedArchive: Archive, destination: os.Path, predicate: Extractor.Predicate): zio.Chunk[ExtractedItem] =
     ExtractionTask(predicate, destination, CliLogger(), nesting = None).run(LocatedArchive(wrappedArchive, DeepPath("dummy")))
 
   "Extraction" should {
@@ -258,9 +258,9 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       val extractor = Extractor(logger, ExtractionContext(stagingRoot = out, stagingDirsNested = out))
       val wrapped = Seq.newBuilder[String]
       val wrapper = new extractor.ArchiveWrapper(hints = None) {
-        override def apply(file: java.io.File, deepPath: DeepPath, fallbackFilename: Option[String]): LocatedArchive[?] =
+        override def apply(file: java.io.File, deepPath: DeepPath, fallbackFilename: Option[String]): LocatedArchive =
           throw new AssertionError("should not create archive from file, but from channel")
-        override def apply(channel: SeekableByteChannel, deepPath: DeepPath, filename: String): LocatedArchive[?] = {
+        override def apply(channel: SeekableByteChannel, deepPath: DeepPath, filename: String): LocatedArchive = {
           wrapped += filename
           deepPath.shouldBe(archive.location +> filename)
           super.apply(channel, deepPath, filename)

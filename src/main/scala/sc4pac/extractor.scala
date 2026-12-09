@@ -118,7 +118,7 @@ object Extractor {
     }
   }
 
-  private def tryExtractClickteam(file: java.io.File, targetDir: os.Path, logger: Logger, clickteamVersion: String): Archive[?] = {
+  private def tryExtractClickteam(file: java.io.File, targetDir: os.Path, logger: Logger, clickteamVersion: String): Archive = {
     val args = Seq(file.getPath, targetDir.toString)
     logger.debug(s"""Attempting to extract v$clickteamVersion Clickteam exe installer "${args(0)}" to "${args(1)}"""")
     if (clickteamVersion.toIntOption.isDefined) {  // we validate the version to guard against malicous code injection
@@ -148,8 +148,6 @@ object Extractor {
 
   enum ArchiveFormat { case Nonarchive, Zip, Jar, SevenZip, ClickteamExe, RarOrNsisExe }
 
-  private[Extractor] class PlannedEntry[A](val entry: A, val archiveSubpath: os.SubPath, val validator: Validator, val isNestedArchive: Boolean)
-
   class NestingPolicy(
     val predicate: Extractor.Predicate,
     val destination: os.Path,
@@ -167,12 +165,12 @@ object Extractor {
     logger: Logger,
     nesting: Option[NestingPolicy],
   ) {
-    def run[A](archive: LocatedArchive[A]): Chunk[ExtractedItem] = {
+    def run(archive: LocatedArchive): Chunk[ExtractedItem] = {
       logger.debug(s"Archive type: ${archive.archive.getClass.getSimpleName}")
       extractSelected(archive, selectEntries(archive))
     }
 
-    def selectEntries[A](archive: LocatedArchive[A]): Chunk[PlannedEntry[A]] = {
+    def selectEntries(archive: LocatedArchive): Chunk[archive.PlannedEntry] = {
       archive.archive.iterateEntries
         .flatMap { entry =>
           val relativePathString = archive.archive.getEntryPath(entry)
@@ -204,13 +202,13 @@ object Extractor {
             val validatorOpt2 = validatorOpt1.orElse(nesting.flatMap(_.predicate(subpath)))  // first predicate must have priority
             val isNestedArchive = validatorOpt1.isEmpty && validatorOpt2.isDefined
             logger.extractingArchiveEntry(subpath, validatorOpt2.isDefined)
-            validatorOpt2.map(PlannedEntry(entry, subpath, _, isNestedArchive = isNestedArchive))
+            validatorOpt2.map(archive.PlannedEntry(entry, subpath, _, isNestedArchive = isNestedArchive))
           }
         }
         .to(Chunk)
     }
 
-    def extractSelected[A](archive: LocatedArchive[A], entries: Chunk[PlannedEntry[A]]): Chunk[ExtractedItem] = {
+    def extractSelected(archive: LocatedArchive, entries: Chunk[archive.PlannedEntry]): Chunk[ExtractedItem] = {
       if (entries.isEmpty) {
         Chunk.empty  // nothing to extract
       } else {
@@ -251,7 +249,7 @@ object Extractor {
       }
     }
 
-    private def extractEntriesFromNested(wrappedNestedArchive: LocatedArchive[?]): Chunk[ExtractedItem] = {
+    private def extractEntriesFromNested(wrappedNestedArchive: LocatedArchive): Chunk[ExtractedItem] = {
       logger.debug(s"Extracting nested archive")
       val extractedNestedFiles = nesting.get.extractEntriesTask.run(wrappedNestedArchive)
       logger.debug(s"Finished extracting nested archive")
@@ -350,8 +348,10 @@ object Extractor {
   }
   export DeepPath.DeepPath
 
-  class LocatedArchive[A](val archive: Archive[A], val location: DeepPath) extends java.io.Closeable {
+  class LocatedArchive(val archive: Archive, val location: DeepPath) extends java.io.Closeable {
     export archive.close
+
+    private[Extractor] class PlannedEntry(val entry: archive.Entry, val archiveSubpath: os.SubPath, val validator: Validator, val isNestedArchive: Boolean)
   }
 
   class ExtractionContext(val stagingRoot: os.Path, stagingDirsNested: os.Path) {
@@ -376,15 +376,15 @@ class Extractor(logger: Logger, context: ExtractionContext) {
     * additional hints like Clickteam version or archive filenames.
     */
   class ArchiveWrapper(hints: Option[JD.ArchiveType]) {
-    def apply(file: java.io.File, deepPath: DeepPath, fallbackFilename: Option[String]): LocatedArchive[?] = {
+    def apply(file: java.io.File, deepPath: DeepPath, fallbackFilename: Option[String]): LocatedArchive = {
       fromFormat(categorize(file.getName, fallbackFilename), file, fallbackFilename.getOrElse(file.getName), deepPath)
     }
-    def apply(channel: SeekableByteChannel, deepPath: DeepPath, filename: String): LocatedArchive[?] = {
+    def apply(channel: SeekableByteChannel, deepPath: DeepPath, filename: String): LocatedArchive = {
       fromFormat(categorize(filename, fallbackFilename = None), channel, filename, deepPath)
     }
 
-    private def fromFormat(format: ArchiveFormat, input: java.io.File | SeekableByteChannel, overrideFilename: String, deepPath: DeepPath): LocatedArchive[?] = {
-      val archive: Archive[?] =
+    private def fromFormat(format: ArchiveFormat, input: java.io.File | SeekableByteChannel, overrideFilename: String, deepPath: DeepPath): LocatedArchive = {
+      val archive: Archive =
         import ArchiveFormat.*
         format match {
           case Nonarchive =>

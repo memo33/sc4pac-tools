@@ -10,20 +10,21 @@ import org.apache.commons.io.IOUtils
 
 import Archive.EntryAccess
 
-trait Archive[A] extends AutoCloseable {
+trait Archive extends AutoCloseable {
+  type Entry
   /** Enumerate all entries contained in the archive. */
-  def iterateEntries: Iterator[A]
+  def iterateEntries: Iterator[Entry]
   /** The stringified subpath of the entry within the archive. */
-  def getEntryPath(entry: A): String
-  def isDirectory(entry: A): Boolean
-  def isUnixSymlink(entry: A): Boolean
+  def getEntryPath(entry: Entry): String
+  def isDirectory(entry: Entry): Boolean
+  def isUnixSymlink(entry: Entry): Boolean
   def canHaveNested: Boolean = true
 
-  protected def extractEntry(entry: A, target: os.Path, overwrite: Boolean): Unit
-  protected def entryAsSeekableByteChannel(entry: A): Option[SeekableByteChannel] = None
+  protected def extractEntry(entry: Entry, target: os.Path, overwrite: Boolean): Unit
+  protected def entryAsSeekableByteChannel(entry: Entry): Option[SeekableByteChannel] = None
 
-  def visitSelectedEntries[A2, B](entries: Chunk[A2])(getEntry: A2 => A)(handleEntry: A2 => EntryAccess[B]): Chunk[B] = {
-    def go(entry: A, action: EntryAccess[B]): Option[B] = action match {
+  def visitSelectedEntries[A, B](entries: Chunk[A])(getEntry: A => Entry)(handleEntry: A => EntryAccess[B]): Chunk[B] = {
+    def go(entry: Entry, action: EntryAccess[B]): Option[B] = action match {
       case EntryAccess.ExtractFile(target, overwrite, onComplete) =>
         if (overwrite || !os.exists(target)) {
           extractEntry(entry, target, overwrite = overwrite)
@@ -103,13 +104,14 @@ object Archive {
    * reading from the local filesystem, or if we're using third party tools -
    * such as cicdec - for unzipping unknown archives.
    */
-  class WrappedFolder(folder: os.Path) extends Archive[os.Path] {
+  class WrappedFolder(folder: os.Path) extends Archive {
+    type Entry = os.Path
     def close(): Unit = {}
     def iterateEntries = os.walk(folder).iterator
-    def getEntryPath(entry: os.Path) = entry.subRelativeTo(folder).toString
-    def isDirectory(entry: os.Path) = os.isDir(entry)
-    def isUnixSymlink(entry: os.Path) = os.isLink(entry)
-    protected def extractEntry(src: os.Path, target: os.Path, overwrite: Boolean): Unit = {
+    def getEntryPath(entry: Entry) = entry.subRelativeTo(folder).toString
+    def isDirectory(entry: Entry) = os.isDir(entry)
+    def isUnixSymlink(entry: Entry) = os.isLink(entry)
+    protected def extractEntry(src: Entry, target: os.Path, overwrite: Boolean): Unit = {
       os.makeDir.all(target / os.up)
       os.copy.over(src, target, replaceExisting = overwrite)
     }
@@ -118,14 +120,15 @@ object Archive {
   /** A single .dat/.dll/.sc4* file that can just be copied to the target with a
     * new name. The name of input file itself is not meaningful as it comes from the URL in the file cache.
     */
-  class WrappedNonarchive(input: os.Path | SeekableByteChannel, filename: String) extends Archive[Unit] {
+  class WrappedNonarchive(input: os.Path | SeekableByteChannel, filename: String) extends Archive {
+    type Entry = Unit
     def close(): Unit = {}
     def iterateEntries = Iterator(input: Unit)
-    def getEntryPath(entry: Unit) = filename
-    def isDirectory(entry: Unit) = false
-    def isUnixSymlink(entry: Unit) = false
+    def getEntryPath(entry: Entry) = filename
+    def isDirectory(entry: Entry) = false
+    def isUnixSymlink(entry: Entry) = false
     override def canHaveNested = false
-    protected def extractEntry(entry: Unit, target: os.Path, overwrite: Boolean): Unit =
+    protected def extractEntry(entry: Entry, target: os.Path, overwrite: Boolean): Unit =
       input match {
         case src: os.Path => os.copy.over(src, target, replaceExisting = overwrite)
         case channel: SeekableByteChannel => writeByteChannelToFile(channel, target, overwrite = overwrite)
@@ -188,16 +191,17 @@ object Archive {
       }
     }
   }
-  class WrappedZip(archive: ZipFile, underlying: java.io.File | SeekableByteChannel, checkCrc: => WrappedZip.CrcCheck) extends Archive[ZipArchiveEntry] {
+  class WrappedZip(archive: ZipFile, underlying: java.io.File | SeekableByteChannel, checkCrc: => WrappedZip.CrcCheck) extends Archive {
+    type Entry = ZipArchiveEntry
     export archive.close
     import scala.jdk.CollectionConverters.*
     def iterateEntries = archive.getEntries.asScala
-    def getEntryPath(entry: ZipArchiveEntry): String = entry.getName
-    def isDirectory(entry: ZipArchiveEntry): Boolean = entry.isDirectory
-    def isUnixSymlink(entry: ZipArchiveEntry) = entry.isUnixSymlink
-    protected def extractEntry(entry: ZipArchiveEntry, target: os.Path, overwrite: Boolean): Unit =
+    def getEntryPath(entry: Entry): String = entry.getName
+    def isDirectory(entry: Entry): Boolean = entry.isDirectory
+    def isUnixSymlink(entry: Entry) = entry.isUnixSymlink
+    protected def extractEntry(entry: Entry, target: os.Path, overwrite: Boolean): Unit =
       extractEntryCommons(archive.getInputStream(entry), target, overwrite)
-    override protected def entryAsSeekableByteChannel(entry: ZipArchiveEntry): Option[SeekableByteChannel] = {
+    override protected def entryAsSeekableByteChannel(entry: Entry): Option[SeekableByteChannel] = {
       if (entry.getMethod() == java.util.zip.ZipEntry.STORED
         && entry.getSize() == entry.getCompressedSize()
         && entry.isStreamContiguous()
@@ -224,14 +228,15 @@ object Archive {
       case channel: SeekableByteChannel => new Wrapped7z(SevenZFile.builder().setSeekableByteChannel(channel).get())
     }
   }
-  class Wrapped7z(archive: SevenZFile) extends Archive[SevenZArchiveEntry] {
+  class Wrapped7z(archive: SevenZFile) extends Archive {
+    type Entry = SevenZArchiveEntry
     export archive.close
     import scala.jdk.CollectionConverters.*
     def iterateEntries = archive.getEntries.iterator.asScala
-    def getEntryPath(entry: SevenZArchiveEntry): String = entry.getName
-    def isDirectory(entry: SevenZArchiveEntry): Boolean = entry.isDirectory
-    def isUnixSymlink(entry: SevenZArchiveEntry) = false
-    protected def extractEntry(entry: SevenZArchiveEntry, target: os.Path, overwrite: Boolean): Unit =
+    def getEntryPath(entry: Entry): String = entry.getName
+    def isDirectory(entry: Entry): Boolean = entry.isDirectory
+    def isUnixSymlink(entry: Entry) = false
+    protected def extractEntry(entry: Entry, target: os.Path, overwrite: Boolean): Unit =
       extractEntryCommons(archive.getInputStream(entry), target, overwrite)
   }
 
@@ -251,16 +256,17 @@ object Archive {
           new native.Wrapped7zNative(inArchive)
       }
     }
-    class Wrapped7zNative(archive: SZ.IInArchive) extends Archive[Int] {
+    class Wrapped7zNative(archive: SZ.IInArchive) extends Archive {
+      type Entry = Int
       def close() = archive.close()
       def iterateEntries = (0 until archive.getNumberOfItems()).iterator
-      def getEntryPath(entry: Int) = archive.getProperty(entry, SZ.PropID.PATH).asInstanceOf[String]  // assumes that paths in archive are not null
-      def isDirectory(entry: Int) = archive.getProperty(entry, SZ.PropID.IS_FOLDER).asInstanceOf[Boolean]
-      def isUnixSymlink(entry: Int) = archive.getProperty(entry, SZ.PropID.SYM_LINK).asInstanceOf[Boolean]
-      protected def extractEntry(entry: Int, target: os.Path, overwrite: Boolean): Unit =
+      def getEntryPath(entry: Entry) = archive.getProperty(entry, SZ.PropID.PATH).asInstanceOf[String]  // assumes that paths in archive are not null
+      def isDirectory(entry: Entry) = archive.getProperty(entry, SZ.PropID.IS_FOLDER).asInstanceOf[Boolean]
+      def isUnixSymlink(entry: Entry) = archive.getProperty(entry, SZ.PropID.SYM_LINK).asInstanceOf[Boolean]
+      protected def extractEntry(entry: Entry, target: os.Path, overwrite: Boolean): Unit =
         throw UnsupportedOperationException("Use visitSelectedEntries() instead of extractEntry() for 7z archives.")
 
-      override def visitSelectedEntries[A2, B](entries: Chunk[A2])(getEntry: A2 => Int)(handleEntry: A2 => EntryAccess[B]): Chunk[B] = try {
+      override def visitSelectedEntries[A, B](entries: Chunk[A])(getEntry: A => Entry)(handleEntry: A => EntryAccess[B]): Chunk[B] = try {
         val postprocessed = Chunk.newBuilder[B]
         val getEntryInv = entries.map(a => getEntry(a) -> a).toMap
 
