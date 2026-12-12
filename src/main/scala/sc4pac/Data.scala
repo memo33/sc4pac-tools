@@ -275,7 +275,9 @@ object JsonData extends SharedData {
     )
 
   // `source` is local path or remote url, for debugging purposes, see https://github.com/memo33/sc4pac-tools/issues/43
-  case class CheckFile(filename: Option[String], checksum: Checksum = Checksum.empty, source: String = null, etag: Option[zio.http.Header.ETag] = None) derives ReadWriter
+  case class CheckFile(filename: Option[String], checksum: Checksum = Checksum.empty, source: String = null, etag: Option[zio.http.Header.ETag] = None) derives ReadWriter {
+    def sourceOpt: Option[String] = Option(source)  // filters null
+  }
 
   case class ProfileData(id: ProfileId, name: String) derives ReadWriter
 

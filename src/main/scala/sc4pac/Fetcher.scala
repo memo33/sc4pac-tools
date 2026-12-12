@@ -63,7 +63,7 @@ object Fetcher {
       } yield Blob(
         os.Path(file),  // file should already be absolute
         fallbackFilename = checkFileLazy.map(_.flatMap(_.filename)),
-        source = checkFileLazy.map(_.map(_.source).filter(_.nonEmpty)),
+        source = checkFileLazy.map(_.flatMap(_.sourceOpt).filter(_.nonEmpty)),
       )
 
     private def blobToText(blob: Blob): IO[java.io.IOException, String] =
