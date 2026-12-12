@@ -3,8 +3,10 @@ package io.github.memo33.sc4pac
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import net.sf.sevenzipjbinding as SZ
+import java.nio.channels.SeekableByteChannel
 
-import Extractor.{WrappedArchive, WrappedFolder, Wrapped7z, native, WrappedZip, WrappedNonarchive}
+import Extractor.{ExtractedItem, ExtractionTask, NestingPolicy, ExtractionContext, DeepPath, LocatedArchive}
+import Archive.{WrappedFolder, Wrapped7z, native, WrappedZip, WrappedNonarchive}
 import JsonData as JD
 
 class ExtractorSpec extends AnyWordSpec with Matchers {
@@ -93,10 +95,19 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
     predicate
   }
 
+  def extractByPredicate(wrappedArchive: Archive, destination: os.Path, predicate: Extractor.Predicate): zio.Chunk[ExtractedItem] =
+    ExtractionTask(predicate, destination, CliLogger(), nesting = None).run(LocatedArchive(wrappedArchive, DeepPath("dummy")))
+
+  def extractAsset(assetRef: JD.AssetReference, archive: os.Path, destination: os.Path): zio.Chunk[ExtractedItem] = {
+    val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
+    Extractor(CliLogger(), ExtractionContext(stagingRoot = destination, stagingDirsNested = destination))
+      .extract(archive.toIO, fallbackFilename = None, destination, recipe, hints = None, validate = true)._1
+  }
+
   "Extraction" should {
     "support mixed levels of subfolders (Clickteam/folder)" in withSampleFiles { (in, out, files) =>
-      val wrappedArchive = new WrappedFolder(in)  // Clickteam installers are first fully extracted into a folder which is then wrapped
-      wrappedArchive.extractByPredicate(out, createPredicate(), overwrite = true, flatten = false, CliLogger())
+      val wrappedArchive = WrappedFolder(in)  // Clickteam installers are first fully extracted into a folder which is then wrapped
+      extractByPredicate(wrappedArchive, out, createPredicate())
       os.exists(out).shouldBe(true)
       os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
         .shouldBe(files.map(_.subRelativeTo(in / "common" / "prefix")).sorted)
@@ -105,8 +116,8 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
     "support mixed levels of subfolders (7z)" in withSampleFiles { (in, out, files) =>
       val archiveFile = in / os.up / "in.7z"
       createArchive(in, archiveFile, SZ.ArchiveFormat.SEVEN_ZIP)
-      val wrappedArchive = new Wrapped7z(org.apache.commons.compress.archivers.sevenz.SevenZFile.builder().setFile(archiveFile.toIO).get())
-      wrappedArchive.extractByPredicate(out, createPredicate(), overwrite = true, flatten = false, CliLogger())
+      val wrappedArchive = Wrapped7z(archiveFile.toIO)
+      extractByPredicate(wrappedArchive, out, createPredicate())
       os.exists(out).shouldBe(true)
       os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
         .shouldBe(files.map(_.subRelativeTo(in / "common" / "prefix")).sorted)
@@ -117,7 +128,7 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         val archiveFile = in / os.up / s"in.$suffix"
         createArchive(in, archiveFile, format)
         val wrappedArchive = native.Wrapped7zNative(archiveFile.toIO)
-        wrappedArchive.extractByPredicate(out, createPredicate(), overwrite = true, flatten = false, CliLogger())
+        extractByPredicate(wrappedArchive, out, createPredicate())
         os.exists(out).shouldBe(true)
         os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
           .shouldBe(files.map(_.subRelativeTo(in / "common" / "prefix")).sorted)
@@ -145,8 +156,8 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         val archiveFile = in / os.up / s"in.$suffix"
         // os.zip(archiveFile, Seq(in))  // using SZ below instead allows setting encoding
         compressZipFile(in, archiveFile, encoding = if (suffix == "zip") "CP437" else "UTF-8")  // (fake test for .rar files)
-        val wrappedArchive = new WrappedZip(archiveFile.toIO, isJar = suffix != "zip")
-        wrappedArchive.extractByPredicate(out, createPredicate(), overwrite = true, flatten = false, CliLogger())
+        val wrappedArchive = WrappedZip(archiveFile.toIO, isJar = suffix != "zip")
+        extractByPredicate(wrappedArchive, out, createPredicate())
         os.exists(out).shouldBe(true)
         os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
           .shouldBe(files.map(_.subRelativeTo(in / "common" / "prefix")).sorted)
@@ -155,8 +166,8 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
 
     "support plain files" in withSampleFiles { (in, out, files) =>
       for (f <- files) {
-        val wrappedArchive = new WrappedNonarchive(f, f.last)
-        wrappedArchive.extractByPredicate(out, createPredicate(), overwrite = true, flatten = false, CliLogger())
+        val wrappedArchive = WrappedNonarchive(f, f.last)
+        extractByPredicate(wrappedArchive, out, createPredicate())
       }
       os.exists(out).shouldBe(true)
       os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
@@ -178,14 +189,14 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
         os.makeDir.all(jarsDir)
 
         val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
-        Extractor(CliLogger())
-          .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, Some(Extractor.JarExtraction(jarsDir)), hints = None, stagingRoot = out, validate = true)
+        Extractor(CliLogger(), ExtractionContext(stagingRoot = out, stagingDirsNested = jarsDir))
+          .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, hints = None, validate = true)
 
         os.exists(out).shouldBe(true)
         os.walk(out).filter(os.isFile(_)).map(_.subRelativeTo(out)).sorted
           .shouldBe(files.map(_.subRelativeTo(in / "common" / "prefix")).sorted)
-        os.walk(jarsDir).filter(os.isFile(_)).map(_.subRelativeTo(jarsDir)).sorted
-          .shouldBe(Seq(os.SubPath(nestedFile.last)))
+        os.walk(jarsDir).filter(os.isFile(_)).map(_.last).sorted
+          .shouldBe(Seq(nestedFile.last))
       }
     }
 
@@ -200,37 +211,79 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       os.makeDir.all(jarsDir)
 
       val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
-      Extractor(CliLogger())
-        .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, Some(Extractor.JarExtraction(jarsDir)), hints = None, stagingRoot = out, validate = true)
+      Extractor(CliLogger(), ExtractionContext(stagingRoot = out, stagingDirsNested = jarsDir))
+        .extract(archiveFile.toIO, fallbackFilename = None, out, recipe, hints = None, validate = true)
 
       os.exists(out).shouldBe(false)
     }
 
     "not extract DLL with checksum error" in withSampleFiles { (in, out, files) =>
-      val wrappedArchive = new WrappedFolder(in)
+      val wrappedArchive = WrappedFolder(in)
       val assetRef2 = assetRef.copy(withChecksum = Seq(JD.IncludeWithChecksum("h.dll", JD.Checksum.stringToBytes("0000000000000000000000000000000000000000000000000000000000000000"))))
       intercept[Exception](
-        wrappedArchive.extractByPredicate(out, createPredicate(assetRef2), overwrite = true, flatten = false, CliLogger())
+        extractByPredicate(wrappedArchive, out, createPredicate(assetRef2))
       ) shouldBe a[error.ChecksumError]
     }
 
     "not extract DLL without checksum" in withSampleFiles { (in, out, files) =>
-      val wrappedArchive = new WrappedFolder(in)
+      val wrappedArchive = WrappedFolder(in)
       val assetRef2 = assetRef.copy(withChecksum = Seq.empty, include = Seq("h.dll"))
-      wrappedArchive.extractByPredicate(out, createPredicate(assetRef2), overwrite = true, flatten = false, CliLogger())
+      extractByPredicate(wrappedArchive, out, createPredicate(assetRef2))
       os.exists(out).shouldBe(false)  // nothing matched, so out is not created
     }
 
     "not extract non-DBPF files" in withSampleFiles { (in, out, files) =>
-      val wrappedArchive = new WrappedFolder(in)
+      val wrappedArchive = WrappedFolder(in)
       val assetRef2 = assetRef.copy(withChecksum = Seq.empty, include = Seq("readme.txt"))
-      wrappedArchive.extractByPredicate(out, createPredicate(assetRef2), overwrite = true, flatten = false, CliLogger())
+      extractByPredicate(wrappedArchive, out, createPredicate(assetRef2))
       os.exists(out).shouldBe(false)  // nothing matched, so out is not created
     }
 
     "not extract archive with checksum error" ignore {
       // this is a property of the FileCache/Downloader, not the Extractor, so needs to be tested elsewhere
       // See ApiSpecZIO: /update (invalid asset checksum)
+    }
+
+    "read uncompressed nested zip files directly without extracting" in withTempDir { (tmpDir) =>
+      val in = tmpDir / "in"
+      val archiveFile = in / "outer-with-stored-inner.zip"
+      util.Using.resource(getClass.getResourceAsStream(s"/${archiveFile.last}")) { input =>
+        os.write(archiveFile, input, createFolders = true)
+      }
+      val archive = LocatedArchive(Archive.WrappedZip(archiveFile.toIO, isJar = false), DeepPath(archiveFile))
+      val out = tmpDir / "out"
+      val predicate: Extractor.Predicate = (subpath) => Option.when(
+        subpath.last.endsWith(".dat")
+      )(Extractor.NoopValidator)
+      val predicate2: Extractor.Predicate = (subpath) => Option.when(
+        subpath.last.endsWith(".zip") ||
+        subpath.last.endsWith(".7z") ||
+        subpath.last.endsWith(".exe")
+      )(Extractor.NoopValidator)
+      val logger = CliLogger()
+      val extractor = Extractor(logger, ExtractionContext(stagingRoot = out, stagingDirsNested = out))
+      val wrapped = Seq.newBuilder[String]
+      val wrapper = new extractor.ArchiveWrapper(hints = None) {
+        override def apply(file: java.io.File, deepPath: DeepPath, fallbackFilename: Option[String]): LocatedArchive =
+          throw new AssertionError("should not create archive from file, but from channel")
+        override def apply(channel: SeekableByteChannel, deepPath: DeepPath, filename: String): LocatedArchive = {
+          wrapped += filename
+          deepPath.shouldBe(archive.location +> filename)
+          super.apply(channel, deepPath, filename)
+        }
+      }
+      val extracted: zio.Chunk[os.Path] =
+        ExtractionTask(
+          predicate, destination = out, logger, nesting = Some(NestingPolicy(  // files from outer archive
+            predicate2, destination = out, wrapper, ExtractionTask(  // nested archives
+              predicate, destination = out, logger, nesting = None,  // files from nested archives
+            ),
+          )),
+        ).run(archive).map(_.path)
+      val expected = Seq("zip", "7z", "exe").map(fmt => out / s"hello-inside-stored-$fmt.dat").sorted
+      extracted.sorted.shouldBe(expected)
+      os.list(out).sorted.shouldBe(expected)
+      wrapped.result().sorted.shouldBe(Seq("zip", "7z", "exe").map(fmt => s"stored-inner-archive.$fmt").sorted)
     }
 
     "handle conditional variants" in {
@@ -264,5 +317,81 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       }
     }
 
+    "extract nested zip as an item when included with checksum" in withTempDir { tmpDir =>
+      val nestedZip = tmpDir / "nested.zip"
+      val outerZip = tmpDir / "outer.zip"
+      val nestedDir = tmpDir / "nested"
+      os.makeDir.all(nestedDir)
+      os.write(nestedDir / "nested.dat", "DBPF dummy")
+      os.zip(nestedZip, Seq(nestedDir))
+      os.zip(outerZip, Seq(nestedZip))
+      val assetRef = JD.AssetReference("dummy",
+        withChecksum = Seq(JD.IncludeWithChecksum(nestedZip.last, sha256 = Downloader.computeChecksum(nestedZip.toIO))),
+      )
+      val out = tmpDir / "out"
+      extractAsset(assetRef, outerZip, destination = out)
+        .map(_.path.last).shouldBe(Seq(nestedZip.last))
+      os.walk(out).filter(os.isFile(_)).map(_.last).shouldBe(Seq(nestedZip.last))  // in particular, not nested.dat
+    }
+
+    "exclude nested zip and extract sibling dat only" in withTempDir { tmpDir =>
+      val nestedDir = tmpDir / "nested"
+      val nestedZip = tmpDir / "nested.zip"
+      val outerDir = tmpDir / "outer"
+      val outerZip = tmpDir / "outer.zip"
+      val outerDat = outerDir / "outer.dat"
+      os.makeDir.all(nestedDir)
+      os.makeDir.all(outerDir)
+      os.write(nestedDir / "nested.dat", "DBPF dummy")
+      os.write(outerDat, "DBPF dummy")
+      os.zip(nestedZip, Seq(nestedDir))
+      os.zip(outerZip, Seq(outerDat, nestedZip))
+      val assetRef = JD.AssetReference("dummy", include = Seq("\\.dat$"), exclude = Seq("nested\\.zip"))
+      val out = tmpDir / "out"
+      extractAsset(assetRef, outerZip, destination = out)
+        .map(_.path.last).shouldBe(Seq("outer.dat"))
+      os.walk(out).filter(os.isFile(_)).map(_.last).shouldBe(Seq("outer.dat"))  // in particular, not nested.dat
+    }
+
+    "ignore duplicate include/exclude patterns" in withTempDir { tmpDir =>
+      val data = tmpDir / "data.dat"
+      os.write(data, "DBPF dummy")
+      val other = tmpDir / "other.dat"
+      os.write(other, "DBPF dummy")
+      val zip = tmpDir / "input.zip"
+      os.zip(zip, Seq(data, other))
+      val assetRef = JD.AssetReference("dummy",
+        include = Seq("/data\\.dat", "/data\\.dat", "oth.*"),
+        exclude = Seq("/other\\.dat", "/other\\.dat"),
+      )
+      val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
+      val out = tmpDir / "out.dat"
+      val (extracted, used) =
+        Extractor(CliLogger(), ExtractionContext(stagingRoot = out, stagingDirsNested = out))
+          .extract(zip.toIO, fallbackFilename = None, out, recipe, hints = None, validate = true)
+      extracted.map(_.path.last).shouldBe(Seq("data.dat"))
+      val bareAsset = BareAsset(ModuleName(assetRef.assetId))
+      val warnings = recipe.usedPatternWarnings(used, bareAsset, short = false)
+      warnings.shouldBe(empty)
+    }
+
+    "warn when include or exclude patterns match no files" in withTempDir { tmpDir =>
+      val zip = tmpDir / "input.zip"
+      os.zip(zip, Seq.empty)
+      val assetRef = JD.AssetReference("dummy",
+        include = Seq("missing-include\\.dat"),
+        exclude = Seq("missing-exclude\\.dat"),
+      )
+      val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
+      val out = tmpDir / "out.dat"
+      val (extracted, used) =
+        Extractor(CliLogger(), ExtractionContext(stagingRoot = out, stagingDirsNested = out))
+          .extract(zip.toIO, fallbackFilename = None, out, recipe, hints = None, validate = true)
+      val bareAsset = BareAsset(ModuleName(assetRef.assetId))
+      val warnings = recipe.usedPatternWarnings(used, bareAsset, short = false)
+      warnings should have length 1
+      warnings.head.value.contains("missing-include\\.dat").shouldBe(true)
+      warnings.head.value.contains("missing-exclude\\.dat").shouldBe(true)
+    }
   }
 }

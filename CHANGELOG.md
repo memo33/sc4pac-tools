@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+- Improved extraction of nested ZIP files.
+  For example, extraction of large installers contained in a ZIP file can now be faster and less resource-heavy if they are stored uncompressed in the ZIP file (method STORE instead of DEFLATE).
+  For details, see #65.
+- If an `include` or `exclude` pattern is duplicated, this does not issue a warning anymore (for example, when different variants are combined that use the same pattern).
+
 
 ## [0.10.1] - 2026-10-15
 ### Changed
