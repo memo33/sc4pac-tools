@@ -60,7 +60,7 @@ jobs:
       - name: Extract
         shell: bash
         run: |
-          unzip -d . sc4pac*.zip
+          7z x sc4pac*.zip
       - name: Test (Windows)
         if: ${{ matrix.platform == 'windows' }}
         shell: pwsh
