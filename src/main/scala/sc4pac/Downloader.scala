@@ -6,7 +6,7 @@ import scala.collection.immutable.ArraySeq
 import java.net.URLConnection
 import java.util.concurrent.atomic.AtomicBoolean
 import coursier.cache as CC
-import zio.{ZIO, IO}
+import zio.{ZIO, IO, Task}
 import upickle.default as UP
 import sc4pac.JsonData as JD
 import sc4pac.error.Artifact2Error
@@ -17,8 +17,7 @@ import zio.http.Header.ETag
   *
   * Our changes of the implementation resolve issues related to timeouts and resuming partial downloads.
   *
-  * TODO This code is a mess and should be rewritten with less indirection and
-  * better wrapping of failures (e.g. using Either or ZIO).
+  * TODO This code is a mess and should be rewritten with less indirection.
   */
 class Downloader(
   artifact: Artifact,  // contains the URL
@@ -44,23 +43,25 @@ class Downloader(
     } else if (artifact.localMirror.isDefined) {
       // download has previously failed, so copy local mirror of file instead
       val mirrorPath = artifact.localMirror.get
-      ZIO.attemptBlocking {
-        val localFilePath = os.Path(localFile.getAbsolutePath())
-        if (localFilePath != mirrorPath) {
-          os.copy.over(mirrorPath, localFilePath, replaceExisting = true, createFolders = true, followLinks = true)
-        }
-        doTouchCheckFile(localFile, url = url, Some(JD.CheckFile(
-          filename = mirrorPath.lastOpt,
-          checksum = JD.Checksum(sha256 = Some(Downloader.computeChecksum(localFile))),
-          source = mirrorPath.toString,
-          etag = None,
-        )))
-        Right(localFile)
-      }.catchSome {
-        case e: java.io.FileNotFoundException if e.getMessage != null => ZIO.succeed(Left(new Artifact2Error.NotFound(e.getMessage)))
-        case e: java.nio.file.NoSuchFileException if e.getMessage != null => ZIO.succeed(Left(new Artifact2Error.NotFound(e.getMessage)))
-        case scala.util.control.NonFatal(e) => ZIO.succeed(Left(wrapDownloadError(e, url)))
-      }.orDie.absolve
+      (for {
+        _        <- ZIO.attemptBlockingIO {
+                      val localFilePath = os.Path(localFile.getAbsolutePath())
+                      if (localFilePath != mirrorPath) {
+                        os.copy.over(mirrorPath, localFilePath, replaceExisting = true, createFolders = true, followLinks = true)
+                      }
+                    }
+        checksum <- ZIO.attemptBlockingIO(Downloader.computeChecksum(localFile))
+        _        <- doTouchCheckFile(localFile, url = url, Some(JD.CheckFile(
+                      filename = mirrorPath.lastOpt,
+                      checksum = JD.Checksum(sha256 = Some(checksum)),
+                      source = mirrorPath.toString,
+                      etag = None,
+                    )))
+      } yield localFile).refineOrDie {
+        case e: java.io.FileNotFoundException if e.getMessage != null => new Artifact2Error.NotFound(e.getMessage)
+        case e: java.nio.file.NoSuchFileException if e.getMessage != null => new Artifact2Error.NotFound(e.getMessage)
+        case scala.util.control.NonFatal(e) => wrapDownloadError(e, url)
+      }
     } else {
       // download remote file
       remote(localFile, url, etag).map(_ => localFile)
@@ -75,90 +76,87 @@ class Downloader(
     )
   }
 
+  /* Acquires lock for duration of `task`, or executes `ifLocked` if cache is locked */
+  private def zioWithCacheLockOr[T](cacheLocation: java.io.File, file: java.io.File)(task: Task[T], ifLocked: Task[T]): Task[T] =
+    ZIO.attempt {
+      CC.CacheLocks.withLockOr(cacheLocation, file)(
+        unsafeRunNoWrap(task),
+        ifLocked = Some(unsafeRunNoWrap(ifLocked)),
+      )
+    }
+
+  private def zioWithUrlLock[T](url: String)(task: Task[T]): Task[Option[T]] =
+    ZIO.attempt {
+      CC.CacheLocks.withUrlLock(url)(unsafeRunNoWrap(task))
+    }
+
   private def remote(file: java.io.File, url: String, etag: Option[ETag]): IO[Artifact2Error, Unit] = {
     Downloader.attemptCancelableOnPool(pool, (isCanceled) => {
-      val tmp = coursier.paths.CachePath.temporaryFile(file)  // file => .file.part
-      logger.downloadingArtifact(url, artifact)
-      var success = false
-      try {
-        val res = downloading(url, file)(
-          CC.CacheLocks.withLockOr(cacheLocation, file)(
-            doDownload(file, url, tmp, isCanceled, oldETag = etag),
-            ifLocked = Some(Left(new Artifact2Error.Locked(file)))  // should not be an issue as long as just one instance of sc4pac is running
+      ZIO.acquireReleaseExitWith(
+        acquire = ZIO.succeed(logger.downloadingArtifact(url, artifact))
+      )(
+        release = (_, exit) => ZIO.succeed(logger.downloadedArtifact(url, success = exit.isSuccess))
+      ) { _ =>
+        val tmp = coursier.paths.CachePath.temporaryFile(file)  // file => .file.part
+        val ifLockedTask = ZIO.fail(new Artifact2Error.Locked(file))  // should not be an issue as long as just one instance of sc4pac is running
+        val task = withDownloadRetries(url)(
+          zioWithCacheLockOr(cacheLocation, file)(
+            doDownloadZIO(file, url, tmp, isCanceled, oldETag = etag),
+            ifLocked = ifLockedTask,
           ),
-          ifLocked = Some(Left(new Artifact2Error.Locked(file)))  // should not be an issue as long as just one instance of sc4pac is running
+          ifLocked = ifLockedTask,
         )
-        success = res.isRight
-        res
-      } finally logger.downloadedArtifact(url, success = success)
-    }).catchAll {
-      case scala.util.control.NonFatal(e) => ZIO.fail(wrapDownloadError(e, url))
-      case e => ZIO.die(e)
+        task
+      }
+    }).refineOrDie {
+      case scala.util.control.NonFatal(e) => wrapDownloadError(e, url)
     }
   }
 
-  /** Wraps download with ArtifactError.DownloadError and ssl retry attempts and
+  /** Wraps download with Artifact2Error.DownloadError and ssl retry attempts and
     * resumption attempts.
     */
-  private def downloading[T](url: String, file: java.io.File)(
-    f: => Either[Artifact2Error, T], ifLocked: => Option[Either[Artifact2Error, T]]
-  ): Either[Artifact2Error, T] = {
-
-    @tailrec
-    def helper(retrySsl: Int, retryResumption: Int): Either[Artifact2Error, T] = {
-      require(retrySsl >= 0 && retryResumption >= 0)
-
-      val resOpt: Either[(Int, Int), Either[Artifact2Error, T]] =
-        try {
-          val res0 = CC.CacheLocks.withUrlLock(url) {
-            try f
-            catch {
-              case nfe: java.io.FileNotFoundException if nfe.getMessage != null =>
-                Left(new Artifact2Error.NotFound(nfe.getMessage))
-            }
-          }
-          res0.orElse(ifLocked).toRight((retrySsl - 1, retryResumption))  // as a safe-guard, we also decrease retry counter here
-        } catch {
-          case _: javax.net.ssl.SSLException if retrySsl >= 1 => Left(retrySsl - 1, retryResumption)
-          case _: java.net.SocketTimeoutException if retryResumption >= 1 =>
-            System.err.println(s"Connection timeout: trying to resume download $url")
-            Left(retrySsl, retryResumption - 1)
-          case scala.util.control.NonFatal(e) => Right(Left(wrapDownloadError(e, url)))
-        }
-
-      resOpt match {
-        case Right(Left(ex: Artifact2Error.WrongLength)) if ex.got < ex.expected && retryResumption >= 1 =>
-          System.err.println(s"File transmission incomplete (${ex.got}/${ex.expected}): trying to resume download $url")
-          helper(retrySsl, retryResumption - 1)
-        case Right(res) => res
-        case Left((retrySsl, retryResumption)) => helper(retrySsl, retryResumption)
-      }
+  private def withDownloadRetries[T](url: String)(task: Task[T], ifLocked: Task[T]): Task[T] = {
+    zioIterateUntilRight((Constants.sslRetryCount, Constants.resumeIncompleteDownloadAttemps)) {
+      (retrySsl, retryResumption) =>
+        zioWithUrlLock(url)(task).someOrElseZIO(ifLocked)
+          .map(Right(_))
+          .catchSome {
+            case nfe: java.io.FileNotFoundException if nfe.getMessage != null =>
+              ZIO.fail(new Artifact2Error.NotFound(nfe.getMessage))
+            case _: javax.net.ssl.SSLException if retrySsl >= 1 =>
+              ZIO.succeed(Left(retrySsl - 1, retryResumption))
+            case _: java.net.SocketTimeoutException if retryResumption >= 1 =>
+              System.err.println(s"Connection timeout: trying to resume download $url")
+              ZIO.succeed(Left(retrySsl, retryResumption - 1))
+            case e: Artifact2Error.WrongLength if e.got < e.expected && retryResumption >= 1 =>
+              System.err.println(s"File transmission incomplete (${e.got}/${e.expected}): trying to resume download $url")
+              ZIO.succeed(Left((retrySsl, retryResumption - 1)))
+            case scala.util.control.NonFatal(e) =>
+              ZIO.fail(wrapDownloadError(e, url))
+         }
     }
-    helper(Constants.sslRetryCount, Constants.resumeIncompleteDownloadAttemps)
   }
 
-  /** Download in blocking fashion. */
-  private def doDownload(file: java.io.File, url: String, tmp: java.io.File, isCanceled: AtomicBoolean, oldETag: Option[ETag]): Either[Artifact2Error, Unit] = {
-    var conn: URLConnection = null
-
-    try {
-      val (conn0, partialDownload) = Downloader.urlConnectionMaybePartial(url, Downloader.PartialDownloadSpec.initBlocking(tmp), credentials, etag = oldETag)
-      conn = conn0
-
+  private def doDownloadZIO(file: java.io.File, url: String, tmp: java.io.File, isCanceled: AtomicBoolean, oldETag: Option[ETag]): Task[Unit] = {
+    ZIO.acquireReleaseWith(
+      acquire = Downloader.PartialDownloadSpec.init(tmp).flatMap(Downloader.urlConnectionMaybePartial(url, _, credentials, etag = oldETag))
+    )(
+      release = (conn, _) => ZIO.succeed(Downloader.closeConn(conn))
+    ) { (conn, partialDownload) =>
       val respCodeOpt = CC.CacheUrl.responseCode(conn)
 
       if (respCodeOpt.contains(404))
-        Left(new Artifact2Error.NotFound(url))
+        ZIO.fail(new Artifact2Error.NotFound(url))
       else if (respCodeOpt.contains(403))
-        Left(new Artifact2Error.Forbidden(url))
+        ZIO.fail(new Artifact2Error.Forbidden(url))
       else if (respCodeOpt.contains(401))
-        Left(new Artifact2Error.Unauthorized(url))
+        ZIO.fail(new Artifact2Error.Unauthorized(url))
       else if (respCodeOpt.contains(429))
-        Left(new Artifact2Error.RateLimited(url))
+        ZIO.fail(new Artifact2Error.RateLimited(url))
       else if (respCodeOpt.contains(304)) {
         logger.debug(s"304 not modified: $url")
-        doTouchCheckFile(file, url, checkFile = None)
-        Right(())  // "not modified" based on etag
+        doTouchCheckFile(file, url, checkFile = None)  // "not modified" based on etag
       } else {
         val lenOpt: Option[Long] =
           for (len0 <- Option(conn.getContentLengthLong).filter(_ >= 0L).orElse(Downloader.lengthFromContentRange(conn))) yield {
@@ -201,7 +199,7 @@ class Downloader(
               false
           }
 
-        def consumeStream(): Either[Artifact2Error, Unit] = {
+        def consumeStream(): Task[Unit] = ZIO.attemptBlockingIO {
           scala.util.Using.resource {
             val baseStream =
               if (isGZip) new java.util.zip.GZIPInputStream(conn.getInputStream)
@@ -215,7 +213,7 @@ class Downloader(
             }
 
             if (!overlapRegionMatches) {
-              Left(new Artifact2Error.DownloadError(s"Partially downloaded file $tmp does not match remote file $url: delete the file and try again.", None))
+              throw new Artifact2Error.DownloadError(s"Partially downloaded file $tmp does not match remote file $url: delete the file and try again.", None)
             } else {
               scala.util.Using.resource(
                 CC.CacheLocks.withStructureLock(cacheLocation) {
@@ -227,82 +225,74 @@ class Downloader(
                 if (interrupted) {
                   val msg = s"Download was canceled, so partially downloaded file is incomplete: $tmp"
                   logger.warn(msg)  // we log this directly, since the error cannot usually be handled via API after websocket was closed
-                  Left(new Artifact2Error.DownloadError(msg, None))
-                } else {
-                  Right(())
+                  throw new Artifact2Error.DownloadError(msg, None)
                 }
               }
             }
           }
         }
 
-        def lengthCheck(): Either[Artifact2Error, Unit] =
+        def lengthCheck(): Task[Unit] =
           lenOpt match {
             case Some(len) if !isGZip =>
-              val tmpLen = if (tmp.exists()) tmp.length() else 0L
-              if (len == tmpLen)
-                Right(())
-              else
-                Left(new Artifact2Error.WrongLength(tmpLen, len, tmp.getAbsolutePath))
-            case _ => Right(())  // TODO In particular, we currently skip the length check if isGZip, as content-length header is not actual file size.
-                                 // GZip encoding is mainly used with JSON files. They will fail to parse anyway if incomplete.
+              ZIO.attemptBlockingIO {
+                val tmpLen = if (tmp.exists()) tmp.length() else 0L
+                if (len != tmpLen) throw new Artifact2Error.WrongLength(tmpLen, len, tmp.getAbsolutePath)
+              }
+            case _ => ZIO.unit  // TODO In particular, we currently skip the length check if isGZip, as content-length header is not actual file size.
+                                // GZip encoding is mainly used with JSON files. They will fail to parse anyway if incomplete.
           }
 
-        def noHtmlCheck(): Either[Artifact2Error, Unit] =
+        def noHtmlCheck(): Task[Unit] =
           if (filename.isDefined) {
-            Right(())
+            ZIO.unit
           } else {
             val htmlPrefix = "<!DOCTYPE"
-            util.Try(os.read.bytes(os.Path(tmp.getAbsolutePath), offset = 0, count = htmlPrefix.length))
+            ZIO.attemptBlockingIO(os.read.bytes(os.Path(tmp.getAbsolutePath), offset = 0, count = htmlPrefix.length))
               .flatMap { bytes =>
                 if (bytes.headOption.contains('<')) {
-                  util.Try(Some(new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1)))
+                  ZIO.attempt(Some(new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1)))
                 } else {
-                  util.Success(None)
+                  ZIO.succeed(None)
                 }
-              } match {
-                case util.Failure(e) =>
+              }
+              .foldZIO(
+                failure = e => {
                   logger.debug(s"Failed to read first bytes of downloaded file for HTML check: ${e.getMessage()}")
-                  Right(())
-                case util.Success(prefixOpt) =>
+                  ZIO.unit
+                },
+                success = prefixOpt => {
                   if (prefixOpt.exists(_.equalsIgnoreCase(htmlPrefix)))
-                    Left(new Artifact2Error.DownloadError(
+                    ZIO.fail(new Artifact2Error.DownloadError(
                       s"File downloaded from $url seems to be an HTML page instead of the expected file, which can happen when the server returns an error page (e.g. temporary maintenance).",
                       None,
                     ))
-                  else Right(())
-              }
+                  else ZIO.unit
+                },
+              )
           }
 
         for {
-          _ <- consumeStream()
-          _ <- lengthCheck()
-          _ <- noHtmlCheck()
-        } yield {
-
-          CC.CacheLocks.withStructureLock(cacheLocation) {
-            coursier.paths.Util.createDirectories(file.toPath.getParent)
-            java.nio.file.Files.move(tmp.toPath, file.toPath, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-          }
-
-          for (lastModified <- lastModifiedOpt)
-            file.setLastModified(lastModified)
-
-          val checksum = Downloader.computeChecksum(file)
-
-          doTouchCheckFile(file, url, Some(JD.CheckFile(
-            filename = filename,
-            checksum = JD.Checksum(sha256 = Some(checksum)),
-            source = url,
-            etag = newETag,
-          )))
-        }
+          _  <- consumeStream()
+          _  <- lengthCheck()
+          _  <- noHtmlCheck()
+          _  <- ZIO.attemptBlockingIO(CC.CacheLocks.withStructureLock(cacheLocation) {
+                  coursier.paths.Util.createDirectories(file.toPath.getParent)
+                  java.nio.file.Files.move(tmp.toPath, file.toPath, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                })
+          checksum <- ZIO.attemptBlockingIO {
+                        lastModifiedOpt.foreach(file.setLastModified)
+                        Downloader.computeChecksum(file)
+                      }
+          _  <- doTouchCheckFile(file, url, Some(JD.CheckFile(
+                  filename = filename,
+                  checksum = JD.Checksum(sha256 = Some(checksum)),
+                  source = url,
+                  etag = newETag,
+                )))
+        } yield ()
       }
-
-    } finally {
-      if (conn != null) Downloader.closeConn(conn)
     }
-
   }
 
   // Here, checkFile's filename is the name as declared in the HTTP header. We store it in
@@ -315,7 +305,7 @@ class Downloader(
   //
   // If checkFile is None, then only the timestamp is updated. For this, the
   // file should already exist.
-  def doTouchCheckFile(file: java.io.File, url: String, checkFile: Option[JD.CheckFile]): Unit = {  // without `updateLinks` as we do not download directories
+  def doTouchCheckFile(file: java.io.File, url: String, checkFile: Option[JD.CheckFile]): Task[Unit] = ZIO.attemptBlockingIO {  // without `updateLinks` as we do not download directories
     val ts = System.currentTimeMillis()
     val f  = FileCache.ttlFile(file)
     for (data <- checkFile) {
@@ -448,7 +438,7 @@ object Downloader {
 
   final class PartialDownloadSpec(val alreadyDownloaded: Long, val trailingBytes: Array[Byte])
   object PartialDownloadSpec {
-    def initBlocking(tmp: java.io.File): Option[PartialDownloadSpec] = {
+    def init(tmp: java.io.File): Task[Option[PartialDownloadSpec]] = ZIO.attemptBlockingIO {
       val alreadyDownloaded = tmp.length()
       if (alreadyDownloaded <= Constants.bufferSizeDownloadOverlap)
         None
@@ -467,73 +457,71 @@ object Downloader {
   /** Open a URL connection for download, optionally for resuming a partial
     * download (if byte-serving is supported by the server).
     */
-  private def urlConnectionMaybePartial(url0: String, specOpt: Option[PartialDownloadSpec], credentials: Downloader.Credentials, etag: Option[ETag]): (URLConnection, Option[PartialDownloadSpec]) = {
-
-    var conn: URLConnection = null
-
-    val res: Either[Option[PartialDownloadSpec], (URLConnection, Option[PartialDownloadSpec])] =
-      try {
-        conn = CC.CacheUrl.url(url0).openConnection()
-        conn match {  // initialization
-          case conn0: java.net.HttpURLConnection =>
-            conn0.setRequestMethod("GET")
-            conn0.setInstanceFollowRedirects(true)  // Coursier sets this to false and handles redirects manually
-            conn0.setRequestProperty("User-Agent", Constants.userAgent)
-            conn0.setRequestProperty("Accept", "*/*")
-            if (specOpt.isEmpty) {  // use gzip only for non-partial downloads
-              conn0.setRequestProperty("Accept-Encoding", "gzip, identity")
+  private def urlConnectionMaybePartial(url0: String, specOpt: Option[Downloader.PartialDownloadSpec], credentials: Downloader.Credentials, etag: Option[ETag]): Task[(URLConnection, Option[PartialDownloadSpec])] = {
+    zioIterateUntilRight(specOpt) { specOpt =>
+      ZIO.attempt(CC.CacheUrl.url(url0).openConnection())
+        .flatMap { conn =>
+          val headersTask = ZIO.attempt {
+            conn match {  // initialization
+              case conn0: java.net.HttpURLConnection =>
+                conn0.setRequestMethod("GET")
+                conn0.setInstanceFollowRedirects(true)  // Coursier sets this to false and handles redirects manually
+                conn0.setRequestProperty("User-Agent", Constants.userAgent)
+                conn0.setRequestProperty("Accept", "*/*")
+                if (specOpt.isEmpty) {  // use gzip only for non-partial downloads
+                  conn0.setRequestProperty("Accept-Encoding", "gzip, identity")
+                }
+                conn0.setConnectTimeout(Constants.urlConnectTimeout.toMillis.toInt)  // timeout for establishing a connection
+                conn0.setReadTimeout(Constants.urlReadTimeout.toMillis.toInt)  // timeout in case of internet outage while downloading a file
+                credentials.addAuthorizationToMatchingConnection(conn0)
+                etag.foreach(e => conn0.setRequestProperty("If-None-Match", e.renderedValue))
+              case _ =>
             }
-            conn0.setConnectTimeout(Constants.urlConnectTimeout.toMillis.toInt)  // timeout for establishing a connection
-            conn0.setReadTimeout(Constants.urlReadTimeout.toMillis.toInt)  // timeout in case of internet outage while downloading a file
-            credentials.addAuthorizationToMatchingConnection(conn0)
-            etag.foreach(e => conn0.setRequestProperty("If-None-Match", e.renderedValue))
-          case _ =>
-        }
-
-        def makeResult[A](x: A): Right[A, (URLConnection, A)] = {
-          if (is4xx(conn)) {
-            closeConn(conn)
-            val respCodeOpt = CC.CacheUrl.responseCode(conn)
-            if (respCodeOpt.contains(404))
-              throw new Artifact2Error.NotFound(url0)
-            else if (respCodeOpt.contains(403))
-              throw new Artifact2Error.Forbidden(url0)
-            else if (respCodeOpt.contains(401))
-              throw new Artifact2Error.Unauthorized(url0)
-            else if (respCodeOpt.contains(429))
-              throw new Artifact2Error.RateLimited(url0)
-            else
-              throw new Exception(s"Connection error ${respCodeOpt.map(_.toString).getOrElse("4xx")}: $conn")  // TODO use an Artifact2Error
-          } else {
-            Right((conn, x))
           }
-        }
 
-        specOpt match {
-          case None =>  // no partial download desired (e.g. if .part file does not exist or is too short)
-            makeResult(None)
-          case Some(spec) =>  // partial download desired
-            val rangeOffset = spec.alreadyDownloaded - Constants.bufferSizeDownloadOverlap  // small overlapping region for checking that partial file is still up-to-date
-            setRangeRequest(conn, rangeOffset) match {
-              case None | Some(false) =>  // established connection does not refer to a partial download, so we start a new connection without range request
-                closeConn(conn)
-                Left(None)  // next specOpt
-              case Some(true) =>  // connection refers to a partial download
-                makeResult(Some(spec))
+          def makeResult[A](x: A): Task[Right[A, (URLConnection, A)]] =
+            ZIO.attempt(is4xx(conn)).flatMap {
+              case true =>
+                // closeConn(conn)
+                val respCodeOpt = CC.CacheUrl.responseCode(conn)
+                if (respCodeOpt.contains(404))
+                  ZIO.fail(Artifact2Error.NotFound(url0))
+                else if (respCodeOpt.contains(403))
+                  ZIO.fail(Artifact2Error.Forbidden(url0))
+                else if (respCodeOpt.contains(401))
+                  ZIO.fail(Artifact2Error.Unauthorized(url0))
+                else if (respCodeOpt.contains(429))
+                  ZIO.fail(Artifact2Error.RateLimited(url0))
+                else
+                  ZIO.fail(Artifact2Error.DownloadError(s"Connection error ${respCodeOpt.map(_.toString).getOrElse("4xx")}: $conn", None))
+              case false =>
+                 ZIO.succeed(Right((conn, x)))
             }
-        }
-      } catch {
-        case scala.util.control.NonFatal(e) =>
-          if (conn != null)
-            closeConn(conn)
-          throw e
-      }
 
-    res match {
-      case Left(specOpt) =>
-        urlConnectionMaybePartial(url0, specOpt, credentials, etag)  // reconnect, possibly starting from 0
-      case Right(ret) =>
-        ret
+          val reqTask = ZIO.attempt {
+            specOpt match {
+              case None =>  // no partial download desired (e.g. if .part file does not exist or is too short)
+                makeResult(None)
+              case Some(spec) =>  // partial download desired
+                val rangeOffset = spec.alreadyDownloaded - Constants.bufferSizeDownloadOverlap  // small overlapping region for checking that partial file is still up-to-date
+                setRangeRequest(conn, rangeOffset) match {
+                  case None | Some(false) =>  // established connection does not refer to a partial download, so we start a new connection without range request
+                    closeConn(conn)
+                    ZIO.succeed(Left(None))  // next specOpt
+                  case Some(true) =>  // connection refers to a partial download
+                    makeResult(Some(spec))
+                }
+            }
+          }.flatten
+
+          (headersTask *> reqTask)
+            .catchSome {
+              case scala.util.control.NonFatal(e) =>
+                if (conn != null)
+                  closeConn(conn)
+                ZIO.fail(e)
+            }
+      }
     }
   }
 
@@ -567,6 +555,7 @@ object Downloader {
     ArraySeq.from(md.digest())
   }
 
+  // TODO zio tasks can already be canceled
   /** This executes an effect on a pool, with the option to cancel the effectful
     * computation. On interrupt, the atomic boolean is flipped from false to true.
     *
@@ -574,9 +563,9 @@ object Downloader {
     * in parallel. (This requires that the effects are not already executed on the
     * `ZIO.blocking` pool, which would start to download EVERYTHING in parallel).
     */
-  def attemptCancelableOnPool[E, A](pool: java.util.concurrent.ExecutorService, effect: AtomicBoolean => Either[E, A]): IO[Throwable | E, A] = {
+  def attemptCancelableOnPool[E, A](pool: java.util.concurrent.ExecutorService, effect: AtomicBoolean => IO[E, A]): IO[Throwable | E, A] = {
     val isCanceled = AtomicBoolean(false)
-    ZIO.attempt(effect(isCanceled))
+    effect(isCanceled).either
       .onExecutionContext(scala.concurrent.ExecutionContext.fromExecutorService(pool))
       .fork.flatMap(_.join)
       .onInterrupt(ZIO.succeed(isCanceled.set(true)))

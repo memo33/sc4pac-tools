@@ -14,7 +14,7 @@ class DownloaderSpec extends AnyWordSpec with Matchers {
       val count = java.util.concurrent.atomic.AtomicInteger(0)
 
       def singleDownload() =
-        Downloader.attemptCancelableOnPool(pool, isCanceled => {
+        Downloader.attemptCancelableOnPool(pool, isCanceled => zio.ZIO.attempt {  // TODO with attemptBlocking this would fail
           // a BLOCKING computation
           var i = 0
           while (i < 20 && !isCanceled.get()) {
@@ -22,7 +22,6 @@ class DownloaderSpec extends AnyWordSpec with Matchers {
             count.getAndIncrement()
             ()
           }
-          Right(())
         })
 
       val manyDownloads = zio.ZIO.foreachPar(1 to 6)(_ => singleDownload())
