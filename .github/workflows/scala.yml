@@ -2,8 +2,6 @@ name: Scala CI
 
 on:
   push:
-    branches:
-      - '**'
   pull_request:
   workflow_dispatch:
 
@@ -13,6 +11,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-sha256: ${{ steps.build.outputs.sha256 }}
+      artifact-name: ${{ steps.build.outputs.name }}
     steps:
     - uses: actions/checkout@v7
       with:
@@ -25,14 +27,25 @@ jobs:
         cache: 'sbt'
     - uses: sbt/setup-sbt@v1
     - name: Build
-      run: make dist && ./sc4pac --version && sha256sum target/dist/sc4pac*.zip
+      id: build
+      run: |
+        make dist
+        ./sc4pac --version
+        name="$(find target/dist/ -type f -name 'sc4pac*.zip' -printf '%f')"
+        echo "name=$name" >> "$GITHUB_OUTPUT"
+        sha256sum "target/dist/$name"
+        sha=$(sha256sum --zero -- "target/dist/$name" | cut -d' ' -f1)
+        echo "sha256=$sha" >> "$GITHUB_OUTPUT"
     - uses: actions/upload-artifact@v7
+      id: upload
       with:
         name: sc4pac-cli-artifact.zip
-        path: target/dist/sc4pac*.zip
+        path: target/dist/${{ steps.build.outputs.name }}
+        if-no-files-found: error
         retention-days: 7
     - name: Test
       run: sbt test
+
 
   # platform-specific tests, mainly checking the launch scripts
   test:
@@ -44,12 +57,13 @@ jobs:
           - os: windows-latest
             platform: windows
     needs: [ build ]
+    if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
     runs-on: ${{ matrix.os }}
     name: test.${{ matrix.platform }}
     steps:
-      - uses: actions/download-artifact@v8  # downloads all artifacts uploaded during this run
+      - uses: actions/download-artifact@v8
         with:
-          merge-multiple: true  # downloads artifacts into same directory .
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -59,8 +73,10 @@ jobs:
           # cache: 'sbt'  # not needed
       - name: Extract
         shell: bash
+        env:
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact-name }}
         run: |
-          7z x sc4pac*.zip
+          7z x "${ARTIFACT_NAME}"
       - name: Test (Windows)
         if: ${{ matrix.platform == 'windows' }}
         shell: pwsh
@@ -136,3 +152,52 @@ jobs:
           wait "$PID2"
           echo "==> Terminating process 1"
           kill "$PID1"
+
+
+  deploy:
+    needs: [ build ]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+      - name: Verify SHA256 of downloaded artifact and extract jar
+        env:
+          ARTIFACT_SHA256: ${{ needs.build.outputs.artifact-sha256 }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact-name }}
+        run: |
+          echo "$ARTIFACT_SHA256  $ARTIFACT_NAME" | sha256sum --check --status -
+          unzip -d . "$ARTIFACT_NAME" sc4pac-cli.jar
+      - name: Attest release artifact
+        id: attest
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            ${{ needs.build.outputs.artifact-name }}
+            sc4pac-cli.jar
+      - name: Verify provenance attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact-name }}
+        run: |
+          gh attestation verify "${ARTIFACT_NAME}" \
+              --deny-self-hosted-runners \
+              --repo "${{ github.repository }}" \
+              --source-digest "${{ github.sha }}" \
+              --signer-workflow "${{ job.workflow_ref }}" \
+              --signer-digest "${{ job.workflow_sha }}"
+      - name: Draft release
+        uses: softprops/action-gh-release@v3
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          draft: true
+          files: |
+            ${{ needs.build.outputs.artifact-name }}
+          body: |-
+            [Release attestation](${{ steps.attest.outputs.attestation-url }}).
