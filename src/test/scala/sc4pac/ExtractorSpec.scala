@@ -98,6 +98,12 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
   def extractByPredicate(wrappedArchive: Archive, destination: os.Path, predicate: Extractor.Predicate): zio.Chunk[ExtractedItem] =
     ExtractionTask(predicate, destination, CliLogger(), nesting = None).run(LocatedArchive(wrappedArchive, DeepPath("dummy")))
 
+  def extractAsset(assetRef: JD.AssetReference, archive: os.Path, destination: os.Path): zio.Chunk[ExtractedItem] = {
+    val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
+    Extractor(CliLogger(), ExtractionContext(stagingRoot = destination, stagingDirsNested = destination))
+      .extract(archive.toIO, fallbackFilename = None, destination, recipe, hints = None, validate = true)._1
+  }
+
   "Extraction" should {
     "support mixed levels of subfolders (Clickteam/folder)" in withSampleFiles { (in, out, files) =>
       val wrappedArchive = WrappedFolder(in)  // Clickteam installers are first fully extracted into a folder which is then wrapped
@@ -311,5 +317,81 @@ class ExtractorSpec extends AnyWordSpec with Matchers {
       }
     }
 
+    "extract nested zip as an item when included with checksum" in withTempDir { tmpDir =>
+      val nestedZip = tmpDir / "nested.zip"
+      val outerZip = tmpDir / "outer.zip"
+      val nestedDir = tmpDir / "nested"
+      os.makeDir.all(nestedDir)
+      os.write(nestedDir / "nested.dat", "DBPF dummy")
+      os.zip(nestedZip, Seq(nestedDir))
+      os.zip(outerZip, Seq(nestedZip))
+      val assetRef = JD.AssetReference("dummy",
+        withChecksum = Seq(JD.IncludeWithChecksum(nestedZip.last, sha256 = Downloader.computeChecksum(nestedZip.toIO))),
+      )
+      val out = tmpDir / "out"
+      extractAsset(assetRef, outerZip, destination = out)
+        .map(_.path.last).shouldBe(Seq(nestedZip.last))
+      os.walk(out).filter(os.isFile(_)).map(_.last).shouldBe(Seq(nestedZip.last))  // in particular, not nested.dat
+    }
+
+    "exclude nested zip and extract sibling dat only" in withTempDir { tmpDir =>
+      val nestedDir = tmpDir / "nested"
+      val nestedZip = tmpDir / "nested.zip"
+      val outerDir = tmpDir / "outer"
+      val outerZip = tmpDir / "outer.zip"
+      val outerDat = outerDir / "outer.dat"
+      os.makeDir.all(nestedDir)
+      os.makeDir.all(outerDir)
+      os.write(nestedDir / "nested.dat", "DBPF dummy")
+      os.write(outerDat, "DBPF dummy")
+      os.zip(nestedZip, Seq(nestedDir))
+      os.zip(outerZip, Seq(outerDat, nestedZip))
+      val assetRef = JD.AssetReference("dummy", include = Seq("\\.dat$"), exclude = Seq("nested\\.zip"))
+      val out = tmpDir / "out"
+      extractAsset(assetRef, outerZip, destination = out)
+        .map(_.path.last).shouldBe(Seq("outer.dat"))
+      os.walk(out).filter(os.isFile(_)).map(_.last).shouldBe(Seq("outer.dat"))  // in particular, not nested.dat
+    }
+
+    "ignore duplicate include/exclude patterns" ignore withTempDir { tmpDir =>  // TODO enable when merged into main branch
+      val data = tmpDir / "data.dat"
+      os.write(data, "DBPF dummy")
+      val other = tmpDir / "other.dat"
+      os.write(other, "DBPF dummy")
+      val zip = tmpDir / "input.zip"
+      os.zip(zip, Seq(data, other))
+      val assetRef = JD.AssetReference("dummy",
+        include = Seq("/data\\.dat", "/data\\.dat", "oth.*"),
+        exclude = Seq("/other\\.dat", "/other\\.dat"),
+      )
+      val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
+      val out = tmpDir / "out.dat"
+      val (extracted, used) =
+        Extractor(CliLogger(), ExtractionContext(stagingRoot = out, stagingDirsNested = out))
+          .extract(zip.toIO, fallbackFilename = None, out, recipe, hints = None, validate = true)
+      extracted.map(_.path.last).shouldBe(Seq("data.dat"))
+      val bareAsset = BareAsset(ModuleName(assetRef.assetId))
+      val warnings = recipe.usedPatternWarnings(used, bareAsset, short = false)
+      warnings.shouldBe(empty)
+    }
+
+    "warn when include or exclude patterns match no files" in withTempDir { tmpDir =>
+      val zip = tmpDir / "input.zip"
+      os.zip(zip, Seq.empty)
+      val assetRef = JD.AssetReference("dummy",
+        include = Seq("missing-include\\.dat"),
+        exclude = Seq("missing-exclude\\.dat"),
+      )
+      val recipe = Extractor.InstallRecipe.fromAssetReference(assetRef, variant = Map.empty)._1
+      val out = tmpDir / "out.dat"
+      val (extracted, used) =
+        Extractor(CliLogger(), ExtractionContext(stagingRoot = out, stagingDirsNested = out))
+          .extract(zip.toIO, fallbackFilename = None, out, recipe, hints = None, validate = true)
+      val bareAsset = BareAsset(ModuleName(assetRef.assetId))
+      val warnings = recipe.usedPatternWarnings(used, bareAsset, short = false)
+      warnings should have length 1
+      warnings.head.value.contains("missing-include\\.dat").shouldBe(true)
+      warnings.head.value.contains("missing-exclude\\.dat").shouldBe(true)
+    }
   }
 }
