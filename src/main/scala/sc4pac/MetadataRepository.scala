@@ -92,8 +92,8 @@ object MetadataRepository {
                      " Contact the maintainer of the channel."
                    ))
         _       <- ZIO.when(scheme > Constants.channelSchemeVersions.max)(ZIO.fail(
-                     s"The channel $contentsUrl has a newer scheme ($scheme) than supported " +
-                     s"by your installation (${Constants.channelSchemeVersions}). Please update to the latest version of sc4pac."
+                     "Please install the latest version of sc4pac. Your current sc4pac version seems out-of-date. " +
+                     s"Reason: The channel $contentsUrl has a newer scheme ($scheme) than supported by your installation (${Constants.channelSchemeVersions})."
                    ))
         channel <- JsonIo.read[JD.Channel](jsonVal, errMsg = contentsUrl)
                      .mapError(e => s"Failed to read channel contents: $e")
