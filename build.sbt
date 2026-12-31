@@ -119,12 +119,14 @@ libraryDependencies ++= Seq(
    * What is not included by us:
    * - 32-bit flavors (x86, armv5/6/7),
    * - musl/Alpine flavors (uncommon for desktops)
+   * Release notes: https://github.com/borisbrodski/sevenzipjbinding/releases
    */
-  "net.sf.sevenzipjbinding" % "sevenzipjbinding"               % "23.01-2.2",  // wrapper
-  "net.sf.sevenzipjbinding" % "sevenzipjbinding-windows-amd64" % "23.01-2.2",
-  "net.sf.sevenzipjbinding" % "sevenzipjbinding-linux-amd64"   % "23.01-2.2",
-  "net.sf.sevenzipjbinding" % "sevenzipjbinding-linux-arm64"   % "23.01-2.2",
-  "net.sf.sevenzipjbinding" % "sevenzipjbinding-mac"           % "23.01-2.2",  // universal (Intel + Apple Silicon)
+  "net.sf.sevenzipjbinding" % "sevenzipjbinding"               % "26.06-2.4",  // wrapper
+  "net.sf.sevenzipjbinding" % "sevenzipjbinding-windows-amd64" % "26.06-2.4",
+  "net.sf.sevenzipjbinding" % "sevenzipjbinding-linux-amd64"   % "26.06-2.4",
+  "net.sf.sevenzipjbinding" % "sevenzipjbinding-linux-arm64"   % "26.06-2.4",
+  "net.sf.sevenzipjbinding" % "sevenzipjbinding-mac-x86_64"    % "26.06-2.4",
+  "net.sf.sevenzipjbinding" % "sevenzipjbinding-mac-arm64"     % "26.06-2.4",
 )
 
 libraryDependencies += "org.slf4j" % "slf4j-nop" % "2.0.7"  // ignore logging in zio-http/netty
