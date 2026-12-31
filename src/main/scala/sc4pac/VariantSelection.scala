@@ -261,12 +261,12 @@ object VariantSelection {
   }
 
   /** Generate combinations that cover all pairs of choices. */
-  private[sc4pac] def pairwiseTestingCombinations(variantChoices: Seq[JD.VariantChoice]): Seq[Variant] = {
+  private[sc4pac] def pairwiseTestingCombinations(variantChoices: Seq[JD.VariantChoice]): Iterator[Variant] = {
     if (variantChoices.isEmpty) {
-      Seq(Map.empty)
+      Iterator(Map.empty)
     } else if (variantChoices.lengthCompare(1) == 0) {  // one variant, so pick all choices
       val vc = variantChoices.head
-      vc.choices.map(value => Map(vc.variantId -> value))
+      vc.choices.map(value => Map(vc.variantId -> value)).iterator
     } else {
       import io.github.pavelicii.allpairs4j.{AllPairs, Parameter}
       val builder = AllPairs.AllPairsBuilder()
@@ -275,27 +275,32 @@ object VariantSelection {
       }
       val allPairs = builder.build()
       import scala.jdk.CollectionConverters.*
-      allPairs.iterator.asScala.map(_.asScala.toMap.asInstanceOf[Map[String, String]]).toSeq
+      allPairs.iterator.asScala.map(_.asScala.toMap.asInstanceOf[Map[String, String]])
     }
   }
 
   /** Generate combinations that
     * - fully cover all regular choices, and
-    * - cover all pairs of conditional choices
+    * - cover all pairs of conditional choices (up to maxVariants)
     * (or, if quick, only first and last variant). */
-  def generateTestingVariants(pkgData: JD.Package, quick: Boolean): Seq[Variant] = {
+  def generateTestingVariants(pkgData: JD.Package, quick: Boolean, maxVariants: Option[Int]): (Seq[Variant], Boolean) = {
     if (pkgData.variantChoices.isEmpty) {
-      Seq(Map.empty)
+      (Seq(Map.empty), false)
     } else if (quick) {
       val first = pkgData.variantChoices.map(vc => (vc.variantId, vc.choices.head)).toMap
       val last = pkgData.variantChoices.map(vc => (vc.variantId, vc.choices.last)).toMap
-      Seq(first, last)
+      (Seq(first, last), false)
     } else {
-      pkgData.variants.flatMap { variantData =>
-        // all regular variants + pairwise testing combinations of conditional variants
-        val conditionalVariantChoices = pkgData.variantChoices.filter(vc => !variantData.variant.contains(vc.variantId))
-        pairwiseTestingCombinations(conditionalVariantChoices).map(_ ++ variantData.variant)
-      }
+      val it =
+        pkgData.variants.iterator
+          .flatMap { variantData =>
+            // all regular variants + pairwise testing combinations of conditional variants
+            val conditionalVariantChoices = pkgData.variantChoices.filter(vc => !variantData.variant.contains(vc.variantId))
+            pairwiseTestingCombinations(conditionalVariantChoices).map(_ ++ variantData.variant)
+          }
+      val keep = it.take(maxVariants.getOrElse(Int.MaxValue)).toSeq
+      val truncated = it.nonEmpty
+      (keep, truncated)
     }
   }
 

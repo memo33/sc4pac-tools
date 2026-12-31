@@ -756,6 +756,8 @@ object Commands {
     output: String = "",
     @ExtraName("q") @HelpMessage("Test fewer variants (only first and last)") @Group("Main") @Tag("Main")
     quick: Boolean = false,
+    @ValueDescription("number") @HelpMessage("Maximum number of variant combinations to test per package (default: -1 = no limit)") @Group("Main") @Tag("Main")
+    maxVariants: Int = -1,
     @HelpMessage("Only list the IDs and versions of the assets required for the test, but do not download or test anything") @Group("Main") @Tag("Main")
     listAssets: Boolean = false,
     @HelpMessage("Only download and cache the assets required for the test, but do not run any tests yet") @Group("Main") @Tag("Main")
@@ -781,6 +783,7 @@ object Commands {
                       mods,
                       outputDir = outputDir,
                       quick = options.quick,
+                      maxVariants = Option(options.maxVariants).filter(_ >= 1),
                       listAssetsOnly = options.listAssets,
                       downloadOnly = options.downloadOnly,
                     )

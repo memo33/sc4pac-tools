@@ -509,7 +509,7 @@ class Sc4pac(val context: ResolutionContext, val tempRoot: os.Path, fileSys: ser
     }
 
     /** Returns true if all tests were successful. */
-    def testInstall(modules: Seq[BareModule], outputDir: Option[os.Path], quick: Boolean, listAssetsOnly: Boolean, downloadOnly: Boolean): RIO[Downloader.Credentials & CliPrompter & Staging, Boolean] = {
+    def testInstall(modules: Seq[BareModule], outputDir: Option[os.Path], quick: Boolean, maxVariants: Option[Int], listAssetsOnly: Boolean, downloadOnly: Boolean): RIO[Downloader.Credentials & CliPrompter & Staging, Boolean] = {
       (for {
         pkgs           <- ZIO.validatePar(modules)(module => infoJson(module).someOrFail(module))
                             .mapError { reasons =>
@@ -517,7 +517,11 @@ class Sc4pac(val context: ResolutionContext, val tempRoot: os.Path, fileSys: ser
                               errs.headOption.getOrElse(error.Sc4pacAssetNotFound("Packages could not be found:", notFoundMods.map(_.orgName).mkString(" ")))
                             }
         resolutionss   <- ZIO.foreach(modules.zip(pkgs)) { (module, pkgData) =>
-                            ZIO.foreach(VariantSelection.generateTestingVariants(pkgData, quick = quick)) { selections =>
+                            val (testingVariants, truncated) = VariantSelection.generateTestingVariants(pkgData, quick = quick, maxVariants = maxVariants)
+                            if (truncated) {
+                              logger.warn(s"The number of variant combinations for package ${module.orgName} is limited to ${maxVariants.getOrElse("?")} during the test, so not all pairwise combinations are covered.")
+                            }
+                            ZIO.foreach(testingVariants) { selections =>
                               val variantSelection = VariantSelection(currentSelections = selections, initialSelections = Map.empty)
                               Resolution.resolveAssetsNoDependencies(module, variantSelection)
                             }.map(_.distinctBy(_.depModuleOf(module)))  // drop duplicates in case of irrelevant variant choices
