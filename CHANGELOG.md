@@ -2,11 +2,21 @@
 
 ## [Unreleased]
 
+
+## [0.10.2] - 2027-01-01
+### Added
+- a `--max-variants` option for the `sc4pac test` command to bound the number of test cases (#61)
+
+### Fixed
+- If an `include` or `exclude` pattern is duplicated, this does not issue a warning anymore (for example, when different variants are combined that use the same pattern).
+
 ### Changed
 - Improved extraction of nested ZIP files.
   For example, extraction of large installers contained in a ZIP file can now be faster and less resource-heavy if they are stored uncompressed in the ZIP file (method STORE instead of DEFLATE).
   For details, see #65.
-- If an `include` or `exclude` pattern is duplicated, this does not issue a warning anymore (for example, when different variants are combined that use the same pattern).
+- If installed package files in Plugins are damaged, modified, or removed, the repair function can now detect this, allowing to re-install the affected packages. (#57, #66) (Modifications of files installed/last updated with older versions of sc4pac are not detected though.)
+- Upgraded the embedded 7zip library to 26.06.
+- Enabled provenance attestations for the release builds.
 
 
 ## [0.10.1] - 2026-10-15
@@ -413,7 +423,8 @@
 ## [0.1.5] - 2023-09-26
 …
 
-[Unreleased]: https://github.com/memo33/sc4pac-tools/compare/0.10.1...HEAD
+[Unreleased]: https://github.com/memo33/sc4pac-tools/compare/0.10.2...HEAD
+[0.10.2]: https://github.com/memo33/sc4pac-tools/compare/0.10.1...0.10.2
 [0.10.1]: https://github.com/memo33/sc4pac-tools/compare/0.10.0...0.10.1
 [0.10.0]: https://github.com/memo33/sc4pac-tools/compare/0.9.5...0.10.0
 [0.9.5]: https://github.com/memo33/sc4pac-tools/compare/0.9.4...0.9.5

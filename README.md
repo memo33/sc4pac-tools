@@ -94,8 +94,8 @@ The GUI is located in the <a href="https://github.com/memo33/sc4pac-gui/releases
 650-religion
 660-parks
 700-transit
-710-automata
 770-network-addon-mod
+780-automata
 895-my-overrides       (your manually installed zzz-folders)
 900-overrides
 ```
