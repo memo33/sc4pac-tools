@@ -212,7 +212,7 @@ class Api(val options: sc4pac.cli.Commands.ServerOptions, console: zio.Console, 
       }
     }
 
-  type ProfileRouteEnv[R] = R & service.FileSystem & Fetcher & ProfileStorage
+  type ProfileRouteEnv[R] = R & service.FileSystem & Integrity & Fetcher & ProfileStorage
 
   /** Routes that require a `profile=id` query parameter as part of the URL. */
   def profileRoutes = zio.Chunk[(Route[ProfileRouteEnv[UserInfo], Nothing], AuthScope)](
@@ -346,10 +346,10 @@ class Api(val options: sc4pac.cli.Commands.ServerOptions, console: zio.Console, 
                                     WebSocketPrompter(wsChannel, wsLogger),
                                     credentials,
                                   )))
-                                  .provideSome[Profile & WebSocketLogger & service.FileSystem](Staging.live)
+                                  .provideSome[Profile & WebSocketLogger & service.FileSystem & Integrity](Staging.live)
               } yield ResultMessage(ok = true)
 
-            val wsTask: zio.RIO[Profile & service.FileSystem & ProfileStorage, Unit] =
+            val wsTask: zio.RIO[Profile & service.FileSystem & Integrity & ProfileStorage, Unit] =
               WebSocketLogger.run(console, send = msg => wsChannel.send(Read(jsonFrame(msg)))) {
                 (for {
                   finalMsg <- updateTask.catchAll {
@@ -829,7 +829,7 @@ class Api(val options: sc4pac.cli.Commands.ServerOptions, console: zio.Console, 
     r
   }
 
-  def routes(webAppDir: Option[os.Path]): Routes[TokenService & service.FileSystem & ServerFiber & Client & Ref[ServerConnection] & Fetcher & ProfileStorage, Nothing] = {
+  def routes(webAppDir: Option[os.Path]): Routes[TokenService & service.FileSystem & Integrity & ServerFiber & Client & Ref[ServerConnection] & Fetcher & ProfileStorage, Nothing] = {
     val authRoutes = literal("auth") / authEndpoints
     (authRoutes ++ tokenRoutes ++ webAppDir.map(staticRoutes).getOrElse(Routes.empty))
   }

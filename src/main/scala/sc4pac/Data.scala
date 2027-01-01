@@ -3,10 +3,10 @@ package sc4pac
 
 import coursier.core.{ModuleName, Organization}
 import coursier.core as C
-import upickle.default.{ReadWriter, readwriter, stringKeyRW}
+import upickle.default.{ReadWriter, readwriter, stringKeyRW, read, writeJs}
 import java.nio.file.{Path as NioPath}
 import zio.{ZIO, IO, RIO, URIO, Task}
-import scala.collection.immutable.ArraySeq
+import scala.collection.immutable.{ArraySeq, SortedSet}
 import java.time.temporal.ChronoUnit
 
 import sc4pac.Resolution.{Dep, DepModule, DepAsset}
@@ -141,6 +141,7 @@ object JsonData extends SharedData {
     updatedAt: Instant = installedAtDummy,  // since scheme 2
     reinstall: Boolean = false,  // since scheme 2+
     iniFiles: Seq[IniFileData] = Seq.empty,  // since scheme 2+
+    pkgHash: Option[PackageHash] = PackageHash.empty,  // since scheme 2+
   ) derives ReadWriter {
     def toDepModule = DepModule(Organization(group), ModuleName(name), version = version, variant = variant)
     def toBareModule = BareModule(Organization(group), ModuleName(name))
@@ -188,6 +189,7 @@ object JsonData extends SharedData {
             updatedAt = if (stagedItem.isDefined) now else previousPkg.updatedAt,
             reinstall = false,
             iniFiles = stagedItem.map(_.inis.map(_.toJsonData)).getOrElse(previousPkg.iniFiles),
+            pkgHash = stagedItem.map(item => Some(item.pkgHash)).getOrElse(previousPkg.pkgHash),
           )
         },
         assets = arts.map(dep => Asset(
@@ -257,6 +259,9 @@ object JsonData extends SharedData {
         hexString.grouped(2).map(ss => java.lang.Short.parseShort(ss, 16).toByte).to(ArraySeq)
       }
     }
+    def longToBytes(x: Long): ArraySeq[Byte] =
+      ArraySeq.ofByte(java.nio.ByteBuffer.allocate(java.lang.Long.BYTES)
+        .order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(x).array())
   }
   protected def emptyChecksum = Checksum.empty
 
@@ -266,6 +271,38 @@ object JsonData extends SharedData {
     readwriter[Map[String, String]].bimap[Checksum](
       (checksum: Checksum) => checksum.sha256.map("sha256" -> Checksum.bytesToString(_)).toMap,
       (m: Map[String, String]) => Checksum(sha256 = m.get("sha256").map(Checksum.stringToBytes))
+    )
+
+  // numFiles = total number of hashed files
+  // extraFiles = non-sc4 file types to include in hash computation
+  case class PackageHash(numFiles: Int, rapid3: ArraySeq[Byte], extraFiles: SortedSet[os.SubPath]) {
+    def encode: String = s"${numFiles}:${Checksum.bytesToString(rapid3)}"
+  }
+  object PackageHash {
+    val empty: Option[PackageHash] = None
+    def decode(str: String, extraFiles: SortedSet[os.SubPath]): PackageHash = {
+      val parts = str.split(":", 2)
+      Numeric[Int].parseString(parts(0)) match {
+        case Some(numFiles) if parts.length == 2 =>
+          PackageHash(numFiles = numFiles, rapid3 = Checksum.stringToBytes(parts(1)), extraFiles)
+        case _ => throw new IllegalArgumentException(s"Invalid pkgHash: $str")
+      }
+    }
+  }
+  given packageHashRw: ReadWriter[Option[PackageHash]] =
+    readwriter[ujson.Obj].bimap[Option[PackageHash]](
+      (pkgHashOpt: Option[PackageHash]) => pkgHashOpt.map { pkgHash =>
+        val r3 = pkgHash.encode
+        if (pkgHash.extraFiles.isEmpty) ujson.Obj("r3" -> r3)
+        else ujson.Obj("r3" -> r3, "extraFiles" -> writeJs(pkgHash.extraFiles))
+      }.orNull,
+      (jsonObjOrNull: ujson.Value) => jsonObjOrNull match {
+        case ujson.Null => None
+        case json: ujson.Obj =>
+          val extraFiles = json.value.get("extraFiles").map(read[SortedSet[os.SubPath]](_)).getOrElse(SortedSet.empty[os.SubPath])
+          Some(PackageHash.decode(json("r3").str, extraFiles))
+        case _ => throw new IllegalArgumentException(s"Invalid pkgHash: $jsonObjOrNull")
+      },
     )
 
   given etagRw: ReadWriter[zio.http.Header.ETag] =

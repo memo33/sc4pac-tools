@@ -198,7 +198,7 @@ class CliPrompter(val logger: CliLogger, autoYes: Boolean) extends Prompter {
     if (autoYes) ZIO.succeed({ logger.log("Deleting orphan files and marking incomplete packages for re-installation."); true })  // if --yes flag is present, always continue
     else Prompt.ifInteractive(
       onFalse = ZIO.fail(new error.Sc4pacNotInteractive(s"Pass --yes to fix broken packages non-interactively.")),
-      onTrue = Prompt.yesNo("Delete orphan files and mark incomplete packages for re-installation?"),
+      onTrue = Prompt.yesNo("Delete orphan files and mark damaged packages for re-installation?"),
     )
   }
 

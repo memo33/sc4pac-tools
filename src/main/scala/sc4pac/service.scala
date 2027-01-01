@@ -33,6 +33,8 @@ trait FileSystem {
 
   def createSymLink(link: os.Path, dest: os.FilePath): Unit = os.symlink(link, dest)
 
+  def newInputStream(path: os.Path): java.io.InputStream = os.read.inputStream(path)
+
 }
 object FileSystem {
   val live: zio.ULayer[FileSystem] = zio.ZLayer.succeed(new FileSystem {})

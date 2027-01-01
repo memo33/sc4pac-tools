@@ -10,7 +10,7 @@ import sc4pac.error.Sc4pacPublishIncomplete
 import sc4pac.Fetcher.Blob
 import sc4pac.Extractor.{ExtractionContext, ExtractedItem}
 
-class Staging(logger: Logger, fileSys: service.FileSystem) {
+class Staging(logger: Logger, fileSys: service.FileSystem, integrity: Integrity) {
 
   def makeStagingDirs(tempRoot: os.Path): ZIO[Scope, java.io.IOException, StagingDirs] =
     ZIO.acquireRelease(
@@ -40,7 +40,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
 
   /** Creates links for dll files from plugins root folder to package subfolder.
     * If link creation fails, this moves the DLL files from package subfolder to plugins root. */
-  private def linkDll(stagingDirs: StagingDirs, dll: os.Path): Task[os.SubPath] =
+  private def linkDll(stagingDirs: StagingDirs, dll: os.Path): Task[(os.SubPath, Boolean)] =
     ZIO.attemptBlockingIO {
       val dllLink = stagingDirs.plugins / dll.last
       if (os.isLink(dllLink) || os.exists(dllLink)) {  // (note that `dllLink` may be an actual file on Windows)
@@ -50,16 +50,19 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
         val _ = os.remove(dllLink, checkExists = false)  // ignoring result for now
       }
       val linkTarget = dll.subRelativeTo(stagingDirs.plugins)
-      try {
-        fileSys.createSymLink(dllLink, linkTarget)
-      } catch { case _: java.io.IOException =>
-        // On Windows, symbolic link creation usually fails without elevated privileges
-        // (see documentation of channel-build command), so instead of using a link,
-        // we just move the DLL file to the plugins root as a fallback.
-        logger.debug(s"Failed to create symbolic link $dllLink -> $linkTarget. Moving file to plugins root instead.")
-        os.move(dll, dllLink)
-      }
-      dllLink.subRelativeTo(stagingDirs.plugins)
+      val isLink =
+        try {
+          fileSys.createSymLink(dllLink, linkTarget)
+          true
+        } catch { case _: java.io.IOException =>
+          // On Windows, symbolic link creation usually fails without elevated privileges
+          // (see documentation of channel-build command), so instead of using a link,
+          // we just move the DLL file to the plugins root as a fallback.
+          logger.debug(s"Failed to create symbolic link $dllLink -> $linkTarget. Moving file to plugins root instead.")
+          os.move(dll, dllLink)
+          false
+        }
+      (dllLink.subRelativeTo(stagingDirs.plugins), isLink)
     }
 
   // moves the INI file from the package subfolder to the staging root if needed
@@ -208,7 +211,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
                             }) {
                               case (id: BareAsset, item: ExtractedItem) =>
                                 for {
-                                  dll <- linkDll(stagingDirs, item.path)  // this potentially moves the DLL away from its original location
+                                  (dll, isLink) <- linkDll(stagingDirs, item.path)  // this potentially moves the DLL away from its original location
                                 } yield {
                                   assert(item.validated.isDefined, s"Checksum of DLL ${item.path} (${id.assetId}) should have been verified")
                                   StageResult.DllInstalled(
@@ -216,6 +219,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
                                     pkgMetadataUrl = resolution.metadataUrls(module),
                                     assetMetadataUrl = resolution.metadataUrls(id),
                                     validatedSha256 = item.validated.get.sha256,
+                                    movedPath = Option.unless(isLink)(item.path),
                                   )
                                 }
                             }
@@ -225,12 +229,27 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
                               case item: ExtractedItem =>
                                 for {
                                   (newIni, strategy, finalName) <- placeIni(stagingDirs, item.path, sha256 = item.validated.get.sha256, iniContext)  // this moves or removes the INI file
-                                } yield StageResult.IniInstalled(newIni, dependency, validatedSha256 = item.validated.get.sha256, finalIniName = finalName, strategy)
+                                } yield StageResult.IniInstalled(
+                                  newIni, dependency, validatedSha256 = item.validated.get.sha256,
+                                  finalIniName = finalName, strategy, movedPath = item.path,
+                                )
                             }
+      movedFiles         =  (dlls.flatMap(_.movedPath) ++ inis.map(_.movedPath)).toSet[os.Path]
+      dllFiles           =  dlls.map(_.dll)
+      pkgHashInputs      =  dllFiles ++ extractions.flatMap { case (_, files, _) =>
+                              files.iterator.map(_.path).filterNot(movedFiles).map(_.subRelativeTo(stagingDirs.plugins))
+                            }  // the extracted files (with dll, without ini) are exactly the ones relevant for the hash
+      pkgHash            <- integrity.computePackageHash(pkgHashInputs, stagingDirs.plugins)
+                              .mapError { (e: java.io.IOException) =>
+                                error.ExtractionFailed(
+                                  "Failed to compute package hash over staged package files.",  // e.g. when AntiVirus software interferes
+                                  e.toString,
+                                )
+                              }
       warningOpt         <- ZIO.when(pkgData.info.warning.nonEmpty)(ZIO.attempt { val w = pkgData.info.warning; logger.warn(w); JD.InformativeWarning(w) })
     } yield StageResult.Item(dependency,
-      files = Seq(pkgFolder) ++ (dlls.map(_.dll) ++ inis.filter(_.strategy != IniStrategy.Skip).map(_.ini)),
-      pkgData, warningOpt.toSeq ++ artifactWarnings, dlls, inis, luaScripts,
+      files = Seq(pkgFolder) ++ (dllFiles ++ inis.filter(_.strategy != IniStrategy.Skip).map(_.ini)),
+      pkgData, warningOpt.toSeq ++ artifactWarnings, dlls, inis, luaScripts, pkgHash,
     )
   }
 
@@ -321,7 +340,7 @@ class Staging(logger: Logger, fileSys: service.FileSystem) {
 }
 
 object Staging {
-  val live: zio.URLayer[Logger & service.FileSystem, Staging] = zio.ZLayer.fromFunction(Staging.apply)
+  val live: zio.URLayer[Logger & service.FileSystem & Integrity, Staging] = zio.ZLayer.fromFunction(Staging.apply)
 
   class StagingDirs(
     val root: os.Path,
@@ -339,6 +358,7 @@ object Staging {
       val dlls: Seq[DllInstalled],
       val inis: Seq[IniInstalled],
       val scripts: Seq[LuaInstalled],
+      val pkgHash: JD.PackageHash,
     )
     class DllInstalled(
       val dll: os.SubPath,
@@ -347,6 +367,7 @@ object Staging {
       val pkgMetadataUrl: java.net.URI,
       val assetMetadataUrl: java.net.URI,
       val validatedSha256: collection.immutable.ArraySeq[Byte],
+      val movedPath: Option[os.Path],
     )
     class IniInstalled(
       val ini: os.SubPath,  // filename_sc4pacnew.ini
@@ -354,6 +375,7 @@ object Staging {
       val validatedSha256: collection.immutable.ArraySeq[Byte],
       val finalIniName: String,  // filename.ini
       val strategy: IniStrategy,
+      val movedPath: os.Path,
     ) {
       def toJsonData: JD.IniFileData = JD.IniFileData(file = ini, checksum = JD.Checksum(sha256 = Some(validatedSha256)), finalName = finalIniName)
     }

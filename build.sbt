@@ -100,6 +100,8 @@ libraryDependencies += "io.circe" %% "circe-yaml" % "0.14.2"  // or circle-yaml-
 
 libraryDependencies += "org.apache.commons" % "commons-compress" % "1.28.0"  // zip extraction
 
+libraryDependencies += "com.dynatrace.hash4j" % "hash4j" % "0.31.0"  // rapidhashV3 hash
+
 libraryDependencies += "com.github.alexarchambault" %% "case-app" % "2.1.0-M25"  // command-line app helper
 
 libraryDependencies += "dev.dirs" % "directories" % "26"  // platform-specific location of cache, temp, config, etc.

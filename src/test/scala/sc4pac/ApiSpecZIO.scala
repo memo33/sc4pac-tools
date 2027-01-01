@@ -55,7 +55,7 @@ object ApiSpecZIO extends ZIOSpecDefault {
     } yield InmemoryTokenService(initialCredentials, tokenStore, profilesDir))
 
   /** Launches an API server for the duration of the Scope. */
-  val serverLayer: zio.ZLayer[ProfilesDir & service.FileSystem & TokenService & api.ProfileRepo & ProfileStorage, Throwable, ServerOptions] =
+  val serverLayer: zio.ZLayer[ProfilesDir & service.FileSystem & Integrity & TokenService & api.ProfileRepo & ProfileStorage, Throwable, ServerOptions] =
     zio.ZLayer.scoped(
       for {
         profilesDir  <- ZIO.service[ProfilesDir]
@@ -1301,6 +1301,40 @@ object ApiSpecZIO extends ZIOSpecDefault {
             _            <- addTestResult(assertTrue(resp.status.code == 404))  // replay not allowed
           } yield ())
         },
+        suite("/plugins.repair.scan (pkgHash)") {
+          val damageOps = Chunk(
+            "damaged file" -> ((pkgFolder: os.Path) => ZIO.attemptBlockingIO(os.write.append(pkgFolder / "magic.dll", "more bytes"))),
+            "extra file"   -> ((pkgFolder: os.Path) => ZIO.attemptBlockingIO(os.write(pkgFolder / "unknown.sav", "DBPF-dummy-sav-file-contents"))),
+            "removed file" -> ((pkgFolder: os.Path) => ZIO.attemptBlockingIO(os.remove(pkgFolder / "magic.dll"))),
+          )
+          damageOps.map { (testName, damageOp) =>
+            test(testName) {
+              withTestResultRef(ZIO.scoped {
+                for {
+                  _            <- ZIO.acquireRelease(add("test:dll") *> update)(_ => (remove("test:dll") *> update).orDie)
+                  promptMsg    <- getEndpoint(s"plugins.repair.scan?profile=$profileId").flatMap(getBody200[api.PromptMessage.ConfirmRepairPlan])
+                  pluginsRoot  <- ZIO.serviceWith[ProfilesDir](_.path / s"$profileId" / "plugins")
+                  pkgFolder    =  pluginsRoot / "150-mods" / "test.dll.1.sc4pac"
+                  magicDll     =  pkgFolder / "magic.dll"
+                  exists       <- ZIO.attemptBlockingIO(os.exists(magicDll))
+                  _            <- addTestResult(assertTrue(
+                                    promptMsg.plan.isUpToDate,
+                                    exists,
+                                  ))
+                  _            <- damageOp(pkgFolder)
+                  promptMsg    <- getEndpoint(s"plugins.repair.scan?profile=$profileId").flatMap(getBody200[api.PromptMessage.ConfirmRepairPlan])
+                  _            <- addTestResult(assertTrue(
+                                    promptMsg.plan.incompletePackages.map(_.orgName) == Seq("test:dll"),
+                                  ))
+                  _            <- postEndpoint(s"plugins.repair?profile=$profileId", jsonBody(promptMsg.responses("Yes")))
+                  _            <- update
+                  promptMsg    <- getEndpoint(s"plugins.repair.scan?profile=$profileId").flatMap(getBody200[api.PromptMessage.ConfirmRepairPlan])
+                  _            <- addTestResult(assertTrue(promptMsg.plan.isUpToDate))
+                } yield ()
+              })
+            }
+          }
+        },
 
       )
     }).provideSomeLayerShared(fileServerLayer)  // shared across all tests
@@ -1309,6 +1343,7 @@ object ApiSpecZIO extends ZIOSpecDefault {
   ).provideShared(  // shared across all tests
     profilesDirLayer,
     testFileSystemLayer,
+    Integrity.live,
     serverLayer,
     api.ProfileRepo.live,
     api.MultiProfileStorage.live,

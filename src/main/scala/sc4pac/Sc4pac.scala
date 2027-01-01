@@ -16,7 +16,7 @@ import sc4pac.Fetcher.Blob
 
 // TODO Use `Runtime#reportFatal` or `Runtime.setReportFatal` to log fatal errors like stack overflow
 
-class Sc4pac(val context: ResolutionContext, val tempRoot: os.Path, fileSys: service.FileSystem, profileStorage: ProfileStorage) {  // TODO defaults
+class Sc4pac(val context: ResolutionContext, val tempRoot: os.Path, fileSys: service.FileSystem, profileStorage: ProfileStorage, integrity: Integrity) {  // TODO defaults
 
   val logger = context.logger
 
@@ -105,12 +105,14 @@ class Sc4pac(val context: ResolutionContext, val tempRoot: os.Path, fileSys: ser
     (for {
       pluginsLockData <- profileStorage.loadLock(context.profile)  // at this point, file should already exist
       _ = require(pluginsLockData.scheme > 1, "run an Update before trying to repair plugins, as scheme=1 is not supported anymore")
-      incompletePackages <-
-        ZIO.attemptBlockingIO {
-          pluginsLockData.installed
-            .filter(_.files.exists(subpath => !os.exists(pluginsRoot / subpath, followLinks = true)))  // followLinks=true will detect broken symlinks as well
-            .map(_.toBareModule)
-        }
+      damagedPackages <-
+        ZIO.filter(pluginsLockData.installed) { item =>
+          val hasMissingFiles =
+            ZIO.attemptBlockingIO(item.files.exists(subpath => !os.exists(pluginsRoot / subpath, followLinks = true)))  // followLinks=true will detect broken symlinks as well
+          val hasHashMismatch =
+            item.pkgHash.fold(ZIO.succeed(false))(integrity.verifyPackageHash(_, item.files, pluginsRoot = pluginsRoot).negate)
+          hasMissingFiles || hasHashMismatch
+        }.map(_.map(_.toBareModule))
       expectedPaths = pluginsLockData.installed.iterator.flatMap(_.files).toSet: Set[os.SubPath]
       unexpectedPaths <-
         ZIO.attemptBlockingIO {
@@ -125,7 +127,7 @@ class Sc4pac(val context: ResolutionContext, val tempRoot: os.Path, fileSys: ser
             .map(_.subRelativeTo(pluginsRoot))
             .toSeq.sorted
         }
-    } yield RepairPlan(incompletePackages = incompletePackages, orphanFiles = unexpectedPaths))
+    } yield RepairPlan(incompletePackages = damagedPackages, orphanFiles = unexpectedPaths))
       .catchSome {
         case e: error.FileOpsFailure => ZIO.fail(e)
         case e: java.io.IOException => ZIO.fail(error.FileOpsFailure(e.toString()))
@@ -656,7 +658,7 @@ object Sc4pac {
     // data occasionally (but for now this is good enough)
   }
 
-  def init(config: JD.Config, refreshChannels: Boolean = false): RIO[Profile & Logger & Fetcher & service.FileSystem & ProfileStorage, Sc4pac] = {
+  def init(config: JD.Config, refreshChannels: Boolean = false): RIO[Profile & Logger & Fetcher & service.FileSystem & Integrity & ProfileStorage, Sc4pac] = {
     val channelContentsTtl = if (refreshChannels) Constants.channelContentsTtlRefresh else Constants.channelContentsTtl  // 0 or 30 minutes
     for {
       cacheRoot <- config.cacheRootAbs
@@ -668,8 +670,9 @@ object Sc4pac {
       profile   <- ZIO.service[Profile]
       context   =  new ResolutionContext(repos, fetcher, logger, profile)
       fileSys   <- ZIO.service[service.FileSystem]
+      integrity <- ZIO.service[Integrity]
       profileStorage <- ZIO.service[ProfileStorage]
-    } yield Sc4pac(context, tempRoot, fileSys, profileStorage)
+    } yield Sc4pac(context, tempRoot, fileSys, profileStorage, integrity)
   }
 
   def parseModules(modules: Seq[String]): Either[ErrStr, Seq[BareModule]] = {
@@ -746,6 +749,7 @@ object Sc4pac {
     }
   }
 
+  // TODO rename incompletePackages to damagedPackages for API
   case class RepairPlan(incompletePackages: Seq[BareModule], orphanFiles: Seq[os.SubPath]) derives UP.ReadWriter {
     def isUpToDate: Boolean = incompletePackages.isEmpty && orphanFiles.isEmpty
   }
